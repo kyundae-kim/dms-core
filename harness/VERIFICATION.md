@@ -1,0 +1,71 @@
+# DMS Core 검증 기록
+
+## 기준선
+
+| 검증 | 결과 |
+| --- | --- |
+| `uv run --no-project python -V` | Python 3.14.10 |
+| `uv run --no-project python -m pytest test_dms -m 'not integration' -q` | 188 통과, 통합 6 제외 |
+| `uv run --no-project ruff check dms test_dms` | `UP040` 2건, `UP047` 1건 |
+| `uv run --no-project ruff format --check dms test_dms` | 포맷 차이 4개 파일 |
+| Docker Engine 및 Compose | 각각 29.10.2-3, 5.8.1. 개발 Compose 구성에서 `app`, `minio`, `postgres`, `pgadmin` 확인 |
+
+## 재현
+
+| 검증 | 기준선 결과 |
+| --- | --- |
+| MinIO·SQLite 스트림의 선언량보다 실제 입력이 긴 경우 | 등록 성공, 선언량까지만 보존 |
+| MinIO·SQLite 스트림의 선언량보다 실제 입력이 짧은 경우 | `StorageError` |
+| Docker MinIO 상태 점검 | HTTP 상태 경로는 성공. 컨테이너의 probe는 `curl` 미설치로 실패 |
+| 신규 회귀 테스트를 기준선 `a2e5467`에서 실행 | 실제 저장소 5건 실패. 스트림 길이 4건과 성공한 동시 등록의 본문 유실 1건 재현 |
+| 비동기 회귀 테스트를 기준선에서 실행 | 4건 실패. 파일·MinIO 응답 획득 중 취소 시 자원 미정리와 동기 `response.data`의 이벤트 루프 실행 재현 |
+| 깨끗한 Docker 의존성 설치 | SQLAlchemy 2.1의 비동기 import에서 `greenlet` 누락. `sqlalchemy[asyncio]`로 해결 |
+
+## 최종 명령 결과
+
+| 명령 또는 환경 | 결과 |
+| --- | --- |
+| `uv run --no-project python -m pytest test_dms -m 'not integration' -q` | 194 통과, 통합 12 제외 |
+| Compose `app`에서 `uv run --no-project python -m pytest test_dms -m integration -v` | 12 통과, 건너뛴 테스트 0 |
+| Compose `app`에서 `uv run --no-project python -m pytest test_dms -q` | 206 통과, 건너뛴 테스트 0 |
+| 외부 서비스 연결을 끊은 `app`에서 통합 테스트 | 12개 모두 서비스 연결 불가 사유와 함께 건너뜀 |
+| `uv run --no-project ruff check dms test_dms` | 통과 |
+| `uv run --no-project ruff format --check dms test_dms` | 52개 파일 형식 확인 |
+| `uv lock --check`, `git diff --check` | 통과 |
+| `uv build` 및 새 가상 환경에 wheel 설치 | 소스 배포본과 wheel 빌드 성공. SQLAlchemy 2.1.10과 `greenlet` 3.5.6 설치 및 비동기 SQLite·MinIO 흐름 통과 |
+
+Docker의 Python은 3.14.10이었다. Compose에서 PostgreSQL 17.5와 MinIO는 `healthy`, pgAdmin과 `app`은 `Up` 상태를 확인했다. Docker의 pytest-asyncio 1.5.0은 fixture loop scope 기본값 변경 예정 경고를 표시했다.
+
+## Acceptance Criteria 판정
+
+| 기준 | 판정 | 근거 |
+| --- | --- | --- |
+| 1.1 저장소 주입 및 호스트 소유권 | 충족 | 팩터리·컴포넌트 테스트, PostgreSQL·SQLite·MinIO 실제 연결, 설치 wheel의 초기화 후 버킷 보존 |
+| 1.2 비동기 일치, 루프 격리, 스트림 수명 | 충족 | 비동기 통합 테스트, 실제 Chromium에서 다운로드한 비동기 업로드 본문, 정상·오류·취소·조기 종료 및 동시 종료 회귀 테스트 |
+| 2.1 필수 파티션 및 교차 파티션 오류 | 충족 | 공개 SDK 파티션 테스트, 동일 `browser-team` 식별값을 사용한 두 종류의 실제 저장소 격리 |
+| 2.2 정책 허용·거부·판정 오류 | 충족 | 접근 제어 테스트의 문서·본문·작업 기록·출력 검증, 파일 등록 호출 수와 잘못된 정책 반환값 회귀 테스트 |
+| 3.1 공통 크기와 업로드 정리 | 충족 | 바이트·파일·스트림 테스트, 실제 MinIO의 조기 EOF·여분 입력 4건과 저장 객체·문서 행 부재 확인 |
+| 3.2 자동 증가 ID와 전역 중복 | 충족 | PostgreSQL·SQLite 자동 할당 및 전역 중복 테스트, 동시 등록 뒤 성공한 본문과 객체 1개 보존 |
+| 3.3 파티션별 영속 멱등성 | 충족 | 실제 SQL 작업의 `PENDING`, 진행 중·충돌 오류, SDK 재조립 후 완료 재생과 파티션 격리 |
+| 4.1 파티션 우선 페이지네이션 | 충족 | 공개 목록의 복합 정렬, 크기 경계, 상태·크기·파티션 커서 검증 및 최종 `next_cursor=None` |
+| 4.2 공개 결과와 삭제 은닉 | 충족 | 공개·관리 결과 투영, 삭제 상태별 목록과 본문의 오류 계약 테스트 |
+| 4.3 논리·완전 삭제 및 실패 상태 | 충족 | `FAILED`·`DELETING` 장애 테스트, 실제 삭제와 PostgreSQL 행 상태 확인 |
+| 5.1 파티션·전체·빈 초기화 | 충족 | PostgreSQL·MinIO 실제 초기화, 전체 범위의 고아 본문 제거 및 DMS 외 객체 보존 |
+| 5.2 초기화 부분 실패 | 충족 | 실제 저장소의 객체 삭제 실패 주입으로 세 저장소별 건수, `failed_stores` 및 `ready_for_data_load=False` 확인 후 재시도 성공 |
+| 5.3 점검, 미리보기 및 복구 | 충족 | 누락·고아·미완료 삭제의 실제 점검, 파티션이 다른 계획의 거부, 일괄 계획 재검증 및 항목별 결과 테스트 |
+
+## 브라우저 결과
+
+- Chromium 161.0.8219.4에서 MinIO의 `group`·`personal` 객체 경로를 열었다. `browser-group.txt` 31바이트와 `browser-personal.txt` 33바이트를 UI에서 다운로드해 SDK 입력과 비교했다. 삭제·복구·누락·고아 예제의 제거된 본문은 개인 경로에서 조회되지 않았다. [MinIO 화면](../evidence/minio-partitions.png)
+- pgAdmin Query Tool에서 `dms_goal_browser.document_metadata`의 문서 ID·파티션 종류·파티션 식별값·상태를 조회했다. `available` 2건, `failed` 1건, `deleted` 2건을 확인했고 완전 삭제 및 고아 예제의 행은 결과에 없었다. [pgAdmin 화면](../evidence/pgadmin-document-states.png)
+
+## 실제 저장소 초기화 결과
+
+| 시나리오 | 문서 정보 | 본문 | 업로드 작업 | 적재 준비 |
+| --- | ---: | ---: | ---: | --- |
+| 개인 파티션 초기화 | 4 | 1 | 1 | 가능 |
+| 전체 초기화 | 1 | 2 | 0 | 가능 |
+| 빈 범위 초기화 | 0 | 0 | 0 | 가능 |
+| 객체 일부 삭제 실패 | 1 | 1 | 1 | 불가 |
+
+개인 파티션 초기화 후 그룹 본문을 다시 읽었다. 전체 초기화는 `documents/`의 고아 객체를 정리했다. 부분 실패 시 `failed_stores=('objects',)`였으며, 재시도에서 남은 본문 1건을 제거했다. `documents/` 밖의 검증용 객체는 두 경우 모두 보존됐다.

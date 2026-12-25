@@ -1,10 +1,13 @@
 from __future__ import annotations
 
 import asyncio
-import os
 from collections.abc import AsyncIterator, Iterator
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
+from dataclasses import replace
+from io import BytesIO
 from re import sub
+from threading import Barrier, Event
 from uuid import uuid4
 
 import pytest
@@ -44,13 +47,6 @@ def _sync_postgres_dsn() -> str:
     return "postgresql+psycopg://docmesh:postgres@postgres:5432/dms"
 
 
-def _env_bool(name: str, default: bool) -> bool:
-    value = os.getenv(name)
-    if value is None:
-        return default
-    return value.strip().lower() in {"1", "true", "yes", "on"}
-
-
 def _upload_request(
     document_id: str | None,
     content: bytes,
@@ -65,6 +61,16 @@ def _upload_request(
         content_type="text/plain",
         idempotency_key=idempotency_key,
         idempotency_scope=idempotency_scope,
+    )
+
+
+def _mismatched_stream_request(size: int) -> dms.UploadDocumentStreamRequest:
+    return dms.UploadDocumentStreamRequest(
+        stream=BytesIO(b"abcdef"),
+        size=size,
+        filename="length.txt",
+        content_type="text/plain",
+        document_id=f"length-{size}",
     )
 
 
@@ -200,6 +206,12 @@ def sqlite_factory() -> Iterator[
     bucket_name = _integration_bucket_name()
 
     try:
+        minio_client.bucket_exists(bucket_name)
+    except Exception as exc:  # noqa: BLE001 - skip when the external service is unavailable
+        engine.dispose()
+        pytest.skip(f"MinIO integration service is unavailable: {type(exc).__name__}")
+
+    try:
         yield (
             DocumentManagementSDKFactory(
                 engine=engine,
@@ -217,6 +229,133 @@ def sqlite_factory() -> Iterator[
                     minio_client.remove_object(bucket_name, item.object_name)
             minio_client.remove_bucket(bucket_name)
         engine.dispose()
+
+
+@pytest.mark.parametrize("size", [3, 7])
+def test_factory_rejects_stream_length_mismatch(
+    size: int,
+    integration_factory: tuple[DocumentManagementSDKFactory, Minio, Engine, str],
+) -> None:
+    factory, client, _, bucket = integration_factory
+    sdk = factory.create()
+    request = _mismatched_stream_request(size)
+
+    with pytest.raises(dms.ValidationError, match="Stream size mismatch"):
+        sdk.upload_document_stream(request, partition=DEFAULT_PARTITION)
+
+    assert request.stream.closed is False
+    assert not sdk.list_documents(partition=DEFAULT_PARTITION).items
+    assert not list(client.list_objects(bucket, recursive=True))
+
+
+@pytest.mark.parametrize("size", [3, 7])
+async def test_async_factory_rejects_stream_length_mismatch(
+    size: int,
+    async_integration_factory: tuple[
+        AsyncDocumentManagementSDKFactory, Minio, AsyncEngine, str
+    ],
+) -> None:
+    factory, client, _, bucket = async_integration_factory
+    sdk = await factory.create_async()
+    request = _mismatched_stream_request(size)
+
+    with pytest.raises(dms.ValidationError, match="Stream size mismatch"):
+        await sdk.upload_document_stream(request, partition=DEFAULT_PARTITION)
+
+    assert request.stream.closed is False
+    assert not (await sdk.list_documents(partition=DEFAULT_PARTITION)).items
+    assert not await asyncio.to_thread(
+        lambda: list(client.list_objects(bucket, recursive=True))
+    )
+
+
+def test_concurrent_duplicate_keeps_the_committed_document_body(
+    integration_factory: tuple[DocumentManagementSDKFactory, Minio, Engine, str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    factory, client, _, bucket = integration_factory
+    sdk = factory.create()
+    document_id = "concurrent-document"
+    uploads_ready = Barrier(2, timeout=10)
+    put_object = client.put_object
+
+    def put_together(*args, **kwargs):
+        uploads_ready.wait()
+        return put_object(*args, **kwargs)
+
+    monkeypatch.setattr(client, "put_object", put_together)
+    payloads = [b"first upload", b"second upload"]
+    committed = []
+    duplicates = 0
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        futures = [
+            executor.submit(
+                sdk.upload_document,
+                _upload_request(document_id, payload),
+                partition=DEFAULT_PARTITION,
+            )
+            for payload in payloads
+        ]
+        for payload, future in zip(payloads, futures, strict=True):
+            try:
+                assert future.result(timeout=15).created
+            except dms.DuplicateDocumentError:
+                duplicates += 1
+            else:
+                committed.append(payload)
+
+    assert duplicates == 1
+    stored = sdk.get_document_content(document_id, partition=DEFAULT_PARTITION)
+    assert committed == [stored.content]
+    assert len(list(client.list_objects(bucket, recursive=True))) == 1
+
+
+def test_factory_distinguishes_pending_conflict_and_persistent_replay(
+    integration_factory: tuple[DocumentManagementSDKFactory, Minio, Engine, str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    factory, client, _, bucket = integration_factory
+    sdk = factory.create()
+    request = _upload_request(
+        "idempotent",
+        b"persistent",
+        idempotency_key="publish",
+        idempotency_scope="batch",
+    )
+    upload_started = Event()
+    release_upload = Event()
+    put_object = client.put_object
+
+    def hold_upload(*args, **kwargs):
+        upload_started.set()
+        assert release_upload.wait(10)
+        return put_object(*args, **kwargs)
+
+    monkeypatch.setattr(client, "put_object", hold_upload)
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        pending = executor.submit(
+            sdk.upload_document, request, partition=DEFAULT_PARTITION
+        )
+        try:
+            assert upload_started.wait(10)
+            operation = sdk.get_upload_operation(
+                scope="batch", idempotency_key="publish", partition=DEFAULT_PARTITION
+            )
+            assert operation.to_dict()["state"] == "pending"
+            with pytest.raises(dms.IdempotencyInProgressError):
+                sdk.upload_document(request, partition=DEFAULT_PARTITION)
+            with pytest.raises(dms.IdempotencyConflictError):
+                sdk.upload_document(
+                    replace(request, content=b"different"), partition=DEFAULT_PARTITION
+                )
+        finally:
+            release_upload.set()
+        created = pending.result(timeout=15)
+
+    replayed = factory.create().upload_document(request, partition=DEFAULT_PARTITION)
+    assert created.created and not replayed.created
+    assert created.document_id == replayed.document_id
+    assert len(list(client.list_objects(bucket, recursive=True))) == 1
 
 
 def test_factory_round_trips_document_through_postgres_and_minio(
@@ -287,9 +426,10 @@ def test_factory_round_trips_korean_document_title_through_postgres_and_minio(
         assert metadata.original_filename == filename
         assert downloaded.filename == filename
         assert downloaded.content == content
-        assert internal.storage_key == (
-            f"{partition_storage_prefix(DEFAULT_PARTITION)}{document_id}/{filename}"
+        assert internal.storage_key.startswith(
+            f"{partition_storage_prefix(DEFAULT_PARTITION)}{document_id}/"
         )
+        assert internal.storage_key.endswith(f"/{filename}")
         assert not any("filename" in key.lower() for key in object_stat.metadata)
     finally:
         with suppress(dms.DocumentNotFoundError):

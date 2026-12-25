@@ -4,6 +4,8 @@ import asyncio
 from dataclasses import replace
 from datetime import UTC, datetime
 from io import BytesIO
+from pathlib import Path
+from threading import Event, get_ident
 from types import SimpleNamespace
 from typing import get_type_hints
 
@@ -381,15 +383,53 @@ async def test_async_stream_marks_cleanup_complete_before_propagating_cancellati
     close_task = asyncio.create_task(stream.aclose())
     await started.wait()
 
+    concurrent_close = asyncio.create_task(stream.aclose())
     close_task.cancel()
     await asyncio.sleep(0)
+    close_task.cancel()
     release.set()
     with pytest.raises(asyncio.CancelledError):
         await close_task
+    await concurrent_close
 
     assert stream.closed is True
     await stream.aclose()
     assert close_calls == 1
+
+
+async def test_native_async_file_open_cancellation_closes_the_unreturned_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "cancel-open.txt"
+    path.write_bytes(b"content")
+    original_open = Path.open
+    opened = []
+    loop = asyncio.get_running_loop()
+    started = asyncio.Event()
+    release = Event()
+
+    def slow_open(source: Path, *args, **kwargs):
+        handle = original_open(source, *args, **kwargs)
+        if source == path:
+            opened.append(handle)
+            loop.call_soon_threadsafe(started.set)
+            assert release.wait(5)
+        return handle
+
+    monkeypatch.setattr(Path, "open", slow_open)
+    sdk, objects = _sdk()
+    task = asyncio.create_task(sdk.upload_file(path, partition=PARTITION))
+    try:
+        await asyncio.wait_for(started.wait(), 5)
+        task.cancel()
+        await asyncio.sleep(0)
+    finally:
+        release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(task, 5)
+
+    assert len(opened) == 1 and opened[0].closed
+    assert not objects.items
 
 
 @pytest.mark.asyncio
@@ -856,6 +896,78 @@ class SyncMinioClient:
             for object_name in sorted(self.items)
             if object_name.startswith(prefix)
         )
+
+
+async def test_async_minio_reads_lazy_response_data_off_loop(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client = SyncMinioClient()
+    store = AsyncMinioObjectStore(client=client, bucket_name="documents")
+    storage_key = "documents/off-loop.txt"
+    client.items[storage_key] = (b"payload", "text/plain", {})
+    loop_thread = get_ident()
+
+    class LazyResponse(SyncMinioResponse):
+        @property
+        def data(self) -> bytes:
+            assert get_ident() != loop_thread
+            return self.read()
+
+    response = LazyResponse(b"payload", "text/plain")
+    monkeypatch.setattr(client, "get_object", lambda *_: response)
+
+    assert (await store.get_object("doc", storage_key)).content == b"payload"
+    assert response.closed == response.released == 1
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+async def test_async_factory_closes_minio_response_acquired_during_cancellation(
+    streaming: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    client = SyncMinioClient()
+    loop = asyncio.get_running_loop()
+    started = asyncio.Event()
+    release = Event()
+    original_get = client.get_object
+
+    def slow_get(*args):
+        response = original_get(*args)
+        loop.call_soon_threadsafe(started.set)
+        assert release.wait(5)
+        return response
+
+    monkeypatch.setattr(client, "get_object", slow_get)
+    try:
+        sdk = await AsyncDocumentManagementSDKFactory(
+            engine=engine, minio_client=client, bucket_name="documents"
+        ).create_async()
+        uploaded = await sdk.upload_document(
+            dms.UploadDocumentRequest(
+                content=b"payload", filename="payload.txt", content_type="text/plain"
+            ),
+            partition=PARTITION,
+        )
+        get_content = (
+            sdk.get_document_content_stream if streaming else sdk.get_document_content
+        )
+        task = asyncio.create_task(
+            get_content(uploaded.document_id, partition=PARTITION)
+        )
+        try:
+            await asyncio.wait_for(started.wait(), 5)
+            task.cancel()
+            await asyncio.sleep(0)
+            task.cancel()
+        finally:
+            release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, 5)
+
+        assert len(client.responses) == 1
+        assert client.responses[0].closed == client.responses[0].released == 1
+    finally:
+        await engine.dispose()
 
 
 @pytest.mark.asyncio

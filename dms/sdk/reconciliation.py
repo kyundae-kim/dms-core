@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import inspect
 from collections.abc import Awaitable, Callable
+from dataclasses import replace
 
 from dms.domain.interfaces import (
     AsyncMetadataStore,
@@ -26,6 +27,20 @@ from dms.sdk.types import (
     RecoveryAuditEvent,
     RecoveryIssue,
 )
+
+
+def _recovery_issue(status: DocumentStatus, *, object_exists: bool) -> RecoveryIssue:
+    if status is DocumentStatus.DELETING:
+        return RecoveryIssue.DELETION_INCOMPLETE
+    if status is DocumentStatus.DELETED:
+        return (
+            RecoveryIssue.DELETION_INCOMPLETE if object_exists else RecoveryIssue.NONE
+        )
+    if not object_exists:
+        return RecoveryIssue.OBJECT_MISSING
+    if status is DocumentStatus.FAILED:
+        return RecoveryIssue.FAILED_STATUS
+    return RecoveryIssue.NONE
 
 
 class ReconciliationCoordinator:
@@ -86,22 +101,13 @@ class ReconciliationCoordinator:
             raise StorageError(
                 f"Failed to inspect document content for {document_id}"
             ) from exc
-        if metadata.status is DocumentStatus.DELETED and not object_exists:
-            consistent, issue = True, RecoveryIssue.NONE
-        elif not object_exists:
-            consistent, issue = False, RecoveryIssue.OBJECT_MISSING
-        elif metadata.status is DocumentStatus.DELETING:
-            consistent, issue = False, RecoveryIssue.DELETION_INCOMPLETE
-        elif metadata.status is DocumentStatus.FAILED:
-            consistent, issue = False, RecoveryIssue.FAILED_STATUS
-        else:
-            consistent, issue = True, RecoveryIssue.NONE
+        issue = _recovery_issue(metadata.status, object_exists=object_exists)
         return DocumentInspection(
             document_id=document_id,
             metadata_exists=True,
             object_exists=object_exists,
             status=metadata.status,
-            consistent=consistent,
+            consistent=issue is RecoveryIssue.NONE,
             issue=issue,
             storage_key=metadata.storage_key,
         )
@@ -194,7 +200,15 @@ class ReconciliationCoordinator:
                 document_id=document_id,
                 action=action,
                 applied=not dry_run,
-                inspection=self._inspect_override(document_id, partition=partition),
+                inspection=replace(
+                    inspection,
+                    object_exists=dry_run,
+                    storage_key=storage_key,
+                    consistent=not dry_run,
+                    issue=RecoveryIssue.METADATA_MISSING
+                    if dry_run
+                    else RecoveryIssue.NONE,
+                ),
             )
         if not inspection.metadata_exists:
             raise DocumentNotFoundError(
@@ -229,9 +243,9 @@ class ReconciliationCoordinator:
                         f"Failed to complete deletion for {document_id}"
                     ) from exc
         elif action is RecoveryAction.MARK_FAILED:
-            if inspection.object_exists is not False:
+            if inspection.issue is not RecoveryIssue.OBJECT_MISSING:
                 raise ValidationError(
-                    "mark failed requires existing metadata and an absent object"
+                    "mark failed requires an absent object and a document outside deletion"
                 )
             if not dry_run:
                 self._set_failed(
@@ -416,22 +430,13 @@ class AsyncReconciliationCoordinator:
             raise StorageError(
                 f"Failed to inspect document content for {document_id}"
             ) from exc
-        if metadata.status is DocumentStatus.DELETED and not object_exists:
-            consistent, issue = True, RecoveryIssue.NONE
-        elif not object_exists:
-            consistent, issue = False, RecoveryIssue.OBJECT_MISSING
-        elif metadata.status is DocumentStatus.DELETING:
-            consistent, issue = False, RecoveryIssue.DELETION_INCOMPLETE
-        elif metadata.status is DocumentStatus.FAILED:
-            consistent, issue = False, RecoveryIssue.FAILED_STATUS
-        else:
-            consistent, issue = True, RecoveryIssue.NONE
+        issue = _recovery_issue(metadata.status, object_exists=object_exists)
         return DocumentInspection(
             document_id=document_id,
             metadata_exists=True,
             object_exists=object_exists,
             status=metadata.status,
-            consistent=consistent,
+            consistent=issue is RecoveryIssue.NONE,
             issue=issue,
             storage_key=metadata.storage_key,
         )
@@ -526,9 +531,14 @@ class AsyncReconciliationCoordinator:
                 document_id=document_id,
                 action=action,
                 applied=not dry_run,
-                inspection=await self._inspect_override(
-                    document_id,
-                    partition=partition,
+                inspection=replace(
+                    inspection,
+                    object_exists=dry_run,
+                    storage_key=storage_key,
+                    consistent=not dry_run,
+                    issue=RecoveryIssue.METADATA_MISSING
+                    if dry_run
+                    else RecoveryIssue.NONE,
                 ),
             )
         if not inspection.metadata_exists:
@@ -564,9 +574,9 @@ class AsyncReconciliationCoordinator:
                         f"Failed to complete deletion for {document_id}"
                     ) from exc
         elif action is RecoveryAction.MARK_FAILED:
-            if inspection.object_exists is not False:
+            if inspection.issue is not RecoveryIssue.OBJECT_MISSING:
                 raise ValidationError(
-                    "mark failed requires existing metadata and an absent object"
+                    "mark failed requires an absent object and a document outside deletion"
                 )
             if not dry_run:
                 await self._set_failed(

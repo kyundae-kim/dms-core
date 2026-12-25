@@ -124,9 +124,10 @@ def test_upload_document_preserves_korean_filename_and_content(
     internal = sdk.get_internal_document_metadata(
         result.document_id, partition=DEFAULT_PARTITION
     )
-    assert internal.storage_key == (
-        f"{partition_storage_prefix(DEFAULT_PARTITION)}korean-title/{filename}"
+    assert internal.storage_key.startswith(
+        f"{partition_storage_prefix(DEFAULT_PARTITION)}korean-title/"
     )
+    assert internal.storage_key.endswith(f"/{filename}")
 
     downloaded = sdk.get_document_content(
         result.document_id, partition=DEFAULT_PARTITION
@@ -220,10 +221,10 @@ def test_upload_document_builds_storage_key_with_fixed_prefix_and_sanitized_file
     internal = sdk.get_internal_document_metadata(
         result.document_id, partition=DEFAULT_PARTITION
     )
-    assert internal.storage_key == (
-        f"{partition_storage_prefix(DEFAULT_PARTITION)}"
-        "doc-1/.-nested-quarterly-report.pdf"
+    assert internal.storage_key.startswith(
+        f"{partition_storage_prefix(DEFAULT_PARTITION)}doc-1/"
     )
+    assert internal.storage_key.endswith("/.-nested-quarterly-report.pdf")
     assert object_store.object_exists("doc-1", internal.storage_key) is True
 
 
@@ -260,12 +261,14 @@ def test_upload_document_allows_same_filename_for_different_document_ids(
     second_internal = sdk.get_internal_document_metadata(
         second.document_id, partition=DEFAULT_PARTITION
     )
-    assert first_internal.storage_key == (
-        f"{partition_storage_prefix(DEFAULT_PARTITION)}doc-1/shared.pdf"
+    assert first_internal.storage_key.startswith(
+        f"{partition_storage_prefix(DEFAULT_PARTITION)}doc-1/"
     )
-    assert second_internal.storage_key == (
-        f"{partition_storage_prefix(DEFAULT_PARTITION)}doc-2/shared.pdf"
+    assert second_internal.storage_key.startswith(
+        f"{partition_storage_prefix(DEFAULT_PARTITION)}doc-2/"
     )
+    assert first_internal.storage_key.endswith("/shared.pdf")
+    assert second_internal.storage_key.endswith("/shared.pdf")
     assert first_internal.storage_key != second_internal.storage_key
 
 
@@ -595,8 +598,11 @@ def test_sdk_emits_structured_log_for_successful_upload(
         if getattr(record, "dms_event", None) == "document.upload.succeeded"
     )
     assert record.dms_document_id == "doc-log-1"
-    assert record.dms_storage_key == (
-        f"{partition_storage_prefix(DEFAULT_PARTITION)}doc-log-1/log.txt"
+    assert (
+        record.dms_storage_key
+        == sdk.get_internal_document_metadata(
+            "doc-log-1", partition=DEFAULT_PARTITION
+        ).storage_key
     )
     assert record.dms_file_size == 7
 
@@ -631,7 +637,8 @@ def test_sdk_emits_structured_log_for_metadata_failure(
         if getattr(record, "dms_event", None) == "document.upload.metadata_error"
     )
     assert record.dms_document_id == "doc-log-fail"
-    assert record.dms_storage_key == (
-        f"{partition_storage_prefix(DEFAULT_PARTITION)}doc-log-fail/broken.txt"
+    assert record.dms_storage_key.startswith(
+        f"{partition_storage_prefix(DEFAULT_PARTITION)}doc-log-fail/"
     )
+    assert record.dms_storage_key.endswith("/broken.txt")
     assert record.dms_error_type == "RuntimeError"

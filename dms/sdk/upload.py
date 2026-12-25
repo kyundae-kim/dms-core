@@ -9,7 +9,9 @@ from datetime import UTC, datetime
 from hashlib import sha256
 from time import perf_counter
 from typing import BinaryIO, cast
+from uuid import uuid4
 
+from dms._async import complete_on_cancel
 from dms.domain.interfaces import (
     AsyncMetadataStore,
     AsyncObjectStore,
@@ -80,20 +82,45 @@ def build_upload_fingerprint(
 
 
 class _HashingReader:
-    def __init__(self, stream: BinaryIO) -> None:
+    def __init__(self, stream: BinaryIO, expected_size: int) -> None:
         self._stream = stream
+        self._expected_size = expected_size
         self.bytes_read = 0
+        self.reached_eof = False
         self._hash = sha256()
 
     def read(self, size: int = -1) -> bytes:
-        chunk = self._stream.read(size)
-        if not isinstance(chunk, bytes):
-            raise ValidationError("stream.read() must return bytes")
+        remaining = self._expected_size - self.bytes_read
+        read_size = remaining if size < 0 else min(size, remaining)
+        if read_size == 0:
+            return b""
+        chunk = self._read_chunk(read_size)
+        self.reached_eof = not chunk
         self.bytes_read += len(chunk)
         self._hash.update(chunk)
         return chunk
 
-    def hexdigest(self) -> str:
+    def _read_chunk(self, size: int) -> bytes:
+        chunk = self._stream.read(size)
+        if not isinstance(chunk, bytes):
+            raise ValidationError("stream.read() must return bytes")
+        if len(chunk) > size:
+            raise ValidationError("stream.read() returned more bytes than requested")
+        return chunk
+
+    def size_mismatch_error(self) -> ValidationError:
+        return ValidationError(
+            f"Stream size mismatch: declared {self._expected_size} bytes, "
+            f"read {self.bytes_read}"
+        )
+
+    def verified_checksum(self) -> str:
+        if self.bytes_read != self._expected_size:
+            raise self.size_mismatch_error()
+        if self._read_chunk(1):
+            raise ValidationError(
+                f"Stream size mismatch: input exceeds the declared {self._expected_size} bytes"
+            )
         return self._hash.hexdigest()
 
 
@@ -249,7 +276,7 @@ class UploadService(_LoggingMixin):
             filename=request.filename,
             partition=partition,
         )
-        tracked = _HashingReader(request.stream)
+        tracked = _HashingReader(request.stream, request.size)
         stored_key: str | None = None
         try:
             stored_key = self._object_store.put_object_stream(
@@ -264,16 +291,14 @@ class UploadService(_LoggingMixin):
                     metadata=request.metadata,
                 )
             )
-            if tracked.bytes_read != request.size:
-                raise ValidationError(
-                    f"Stream size mismatch: declared {request.size} bytes, read {tracked.bytes_read}"
-                )
-            checksum = tracked.hexdigest()
-        except ValidationError:
+            checksum = tracked.verified_checksum()
+        except Exception as exc:
             if stored_key is not None:
                 self._delete_uploaded_best_effort(document_id, stored_key)
-            raise
-        except Exception as exc:
+            if isinstance(exc, ValidationError):
+                raise
+            if tracked.reached_eof:
+                raise tracked.size_mismatch_error() from exc
             raise StorageError(
                 f"Failed to store document content for {document_id}"
             ) from exc
@@ -466,9 +491,9 @@ class UploadService(_LoggingMixin):
     def _validate_stream_upload_request(
         cls, request: UploadDocumentStreamRequest
     ) -> None:
-        if request.size <= 0:
+        if type(request.size) is not int or request.size <= 0:
             raise ValidationError("size must be positive")
-        if not hasattr(request.stream, "read"):
+        if not callable(getattr(request.stream, "read", None)):
             raise ValidationError("stream must be a readable binary file")
         cls._validate_upload_fields(request.filename, request.content_type)
 
@@ -532,7 +557,9 @@ class UploadService(_LoggingMixin):
         partition: DocumentPartition,
     ) -> str:
         prefix = partition_storage_prefix(partition)
-        return f"{prefix}{document_id}/{cls._sanitize_filename(filename)}"
+        # A competing upload may write before either metadata insert commits.
+        # Its rollback must only remove the object written by that attempt.
+        return f"{prefix}{document_id}/{uuid4().hex}/{cls._sanitize_filename(filename)}"
 
     @staticmethod
     def _sanitize_filename(filename: str) -> str:
@@ -570,10 +597,8 @@ class AsyncUploadService(_LoggingMixin):
         UploadService._validate_upload_request(request)
         self._validate_file_size(len(request.content))
         checksum = sha256(request.content).hexdigest()
-        return await self._idempotent_upload(
-            request,
-            checksum,
-            partition=partition,
+        return await complete_on_cancel(
+            self._idempotent_upload(request, checksum, partition=partition)
         )
 
     async def _upload_document(
@@ -682,31 +707,9 @@ class AsyncUploadService(_LoggingMixin):
         UploadService._validate_stream_upload_request(request)
         UploadService._validate_partition(partition)
         self._validate_file_size(request.size)
-        return await self._upload_stream_before_cancellation(
-            request,
-            partition=partition,
-        )
-
-    async def _upload_stream_before_cancellation(
-        self,
-        request: UploadDocumentStreamRequest,
-        *,
-        partition: DocumentPartition,
-    ) -> UploadDocumentResult:
-        completion = asyncio.create_task(
+        return await complete_on_cancel(
             self._upload_document_stream(request, partition=partition)
         )
-        try:
-            return await asyncio.shield(completion)
-        except asyncio.CancelledError as cancellation:
-            try:
-                await completion
-            except BaseException as completion_error:  # noqa: BLE001 - preserve cancellation
-                cancellation.add_note(
-                    "stream upload completed with an error while cancellation was "
-                    f"pending: {completion_error!r}"
-                )
-            raise
 
     async def _upload_document_stream(
         self,
@@ -722,7 +725,7 @@ class AsyncUploadService(_LoggingMixin):
             filename=request.filename,
             partition=partition,
         )
-        tracked = _HashingReader(request.stream)
+        tracked = _HashingReader(request.stream, request.size)
         stored_key: str | None = None
         try:
             stored_key = await self._object_store.put_object_stream(
@@ -731,23 +734,20 @@ class AsyncUploadService(_LoggingMixin):
                     storage_key=storage_key,
                     stream=cast(BinaryIO, tracked),
                     size=request.size,
-                    chunk_size=65536,
+                    chunk_size=_STREAM_CHUNK_SIZE,
                     content_type=request.content_type,
                     filename=request.filename,
                     metadata=request.metadata,
                 )
             )
-            if tracked.bytes_read != request.size:
-                raise ValidationError(
-                    f"Stream size mismatch: declared {request.size} bytes, "
-                    f"read {tracked.bytes_read}"
-                )
-            checksum = tracked.hexdigest()
-        except ValidationError:
+            checksum = await asyncio.to_thread(tracked.verified_checksum)
+        except Exception as exc:
             if stored_key is not None:
                 await self._delete_uploaded_best_effort(document_id, stored_key)
-            raise
-        except Exception as exc:
+            if isinstance(exc, ValidationError):
+                raise
+            if tracked.reached_eof:
+                raise tracked.size_mismatch_error() from exc
             raise StorageError(
                 f"Failed to store document content for {document_id}"
             ) from exc
@@ -819,10 +819,7 @@ class AsyncUploadService(_LoggingMixin):
     ) -> UploadDocumentResult:
         key = request.idempotency_key
         if key is None:
-            return await self._upload_without_idempotency(
-                request,
-                partition=partition,
-            )
+            return await self._upload_document(request, partition=partition)
         if not key.strip():
             raise ValidationError("idempotency_key must not be empty")
         if self._operation_store is None:
@@ -864,49 +861,12 @@ class AsyncUploadService(_LoggingMixin):
                 metadata=public_metadata(metadata),
                 created=False,
             )
-        completion = asyncio.create_task(
-            self._complete_idempotent_upload(
-                request=replace(request, document_id=claim.operation.document_id),
-                resolved_scope=resolved_scope,
-                idempotency_key=key,
-                partition=partition,
-            )
+        return await self._complete_idempotent_upload(
+            request=replace(request, document_id=claim.operation.document_id),
+            resolved_scope=resolved_scope,
+            idempotency_key=key,
+            partition=partition,
         )
-        try:
-            return await asyncio.shield(completion)
-        except asyncio.CancelledError as cancellation:
-            try:
-                await completion
-            except (
-                Exception,  # noqa: BLE001 - preserve cancellation after completion
-                asyncio.CancelledError,
-            ) as completion_error:
-                cancellation.add_note(
-                    "idempotent upload completed with an error while cancellation "
-                    f"was pending: {completion_error!r}"
-                )
-            raise
-
-    async def _upload_without_idempotency(
-        self,
-        request: UploadDocumentRequest,
-        *,
-        partition: DocumentPartition,
-    ) -> UploadDocumentResult:
-        completion = asyncio.create_task(
-            self._upload_document(request, partition=partition)
-        )
-        try:
-            return await asyncio.shield(completion)
-        except asyncio.CancelledError as cancellation:
-            try:
-                await completion
-            except BaseException as completion_error:  # noqa: BLE001 - preserve cancellation
-                cancellation.add_note(
-                    "upload completed with an error while cancellation was pending: "
-                    f"{completion_error!r}"
-                )
-            raise
 
     async def _complete_idempotent_upload(
         self,
@@ -923,7 +883,7 @@ class AsyncUploadService(_LoggingMixin):
                 idempotency_key=idempotency_key,
             )
             return result
-        except (Exception, asyncio.CancelledError):
+        except Exception, asyncio.CancelledError:
             try:
                 await self._operation_store.mark_failed(
                     scope=resolved_scope,

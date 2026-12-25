@@ -121,7 +121,52 @@ def test_denied_upload_is_rejected_before_object_storage() -> None:
     assert policy.calls[-1][2] is None
 
 
-def test_policy_protects_public_internal_content_stream_copy_inspection_and_delete() -> None:
+def test_invalid_policy_result_is_denied_before_storage() -> None:
+    class InvalidPolicy:
+        def allows(self, **_):
+            return "host policy did not produce a decision"
+
+    objects = StreamMemoryObjectStore()
+    sdk = dms.DefaultDocumentManagementSDK(
+        metadata_store=CursorMemoryStore(),
+        object_store=objects,
+        access_policy=InvalidPolicy(),
+    )
+
+    with pytest.raises(dms.AccessDeniedError):
+        sdk.upload_document(_request(), partition=PARTITION)
+    assert not objects._items
+
+
+async def test_file_upload_authorizes_once_in_each_sdk(tmp_path) -> None:
+    path = tmp_path / "allowed.txt"
+    path.write_bytes(b"payload")
+    context = dms.AccessContext(roles=frozenset({"writer"}))
+    sync_policy = RolePolicy("writer")
+    sync_sdk = dms.DefaultDocumentManagementSDK(
+        metadata_store=CursorMemoryStore(),
+        object_store=StreamMemoryObjectStore(),
+        access_policy=sync_policy,
+    )
+    async_policy = AsyncRolePolicy("writer")
+    async_sdk = dms.AsyncDocumentManagementSDK.from_async_components(
+        metadata_store=AsyncMetadataMemoryStore(),
+        object_store=AsyncObjectMemoryStore(),
+        access_policy=async_policy,
+    )
+
+    assert sync_sdk.upload_file(
+        path, partition=PARTITION, access_context=context
+    ).created
+    assert (
+        await async_sdk.upload_file(path, partition=PARTITION, access_context=context)
+    ).created
+    assert sync_policy.calls == async_policy.calls == [("upload", context, None)]
+
+
+def test_policy_protects_public_internal_content_stream_copy_inspection_and_delete() -> (
+    None
+):
     metadata_store, object_store, document_id = _seed()
     policy = RolePolicy("reader")
     sdk = dms.DefaultDocumentManagementSDK(
@@ -182,11 +227,14 @@ def test_policy_protects_public_internal_content_stream_copy_inspection_and_dele
         with pytest.raises(dms.AccessDeniedError):
             call()
 
-    assert sdk.get_document_content(
-        document_id,
-        partition=PARTITION,
-        access_context=allowed,
-    ).content == b"protected content"
+    assert (
+        sdk.get_document_content(
+            document_id,
+            partition=PARTITION,
+            access_context=allowed,
+        ).content
+        == b"protected content"
+    )
 
 
 def test_policy_controls_listing_recovery_and_partition_reset() -> None:
@@ -215,7 +263,12 @@ def test_policy_controls_listing_recovery_and_partition_reset() -> None:
         with pytest.raises(dms.AccessDeniedError):
             call()
 
-    assert sdk.list_documents(partition=PARTITION, access_context=admin).items[0].document_id == document_id
+    assert (
+        sdk.list_documents(partition=PARTITION, access_context=admin)
+        .items[0]
+        .document_id
+        == document_id
+    )
     result = sdk.clear_partition_data(
         partition=PARTITION,
         access_context=admin,
@@ -405,11 +458,14 @@ def test_policy_can_distinguish_hard_delete_from_soft_delete() -> None:
             partition=PARTITION,
             access_context=context,
         )
-    assert sdk.get_internal_document_metadata(
-        hard_document_id,
-        partition=PARTITION,
-        access_context=context,
-    ).document_id == hard_document_id
+    assert (
+        sdk.get_internal_document_metadata(
+            hard_document_id,
+            partition=PARTITION,
+            access_context=context,
+        ).document_id
+        == hard_document_id
+    )
 
 
 def test_async_sync_backed_facade_forwards_access_context() -> None:

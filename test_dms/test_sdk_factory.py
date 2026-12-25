@@ -178,7 +178,10 @@ def test_factories_forward_host_access_policy() -> None:
     ).create()
 
     assert sdk._access_policy is policy
-    assert "access_policy" in inspect.signature(AsyncDocumentManagementSDKFactory).parameters
+    assert (
+        "access_policy"
+        in inspect.signature(AsyncDocumentManagementSDKFactory).parameters
+    )
 
 
 def test_sdk_preserves_falsey_injected_operation_store() -> None:

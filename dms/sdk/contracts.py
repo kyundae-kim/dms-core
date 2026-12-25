@@ -9,7 +9,7 @@ from datetime import UTC, datetime
 from hashlib import sha256
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any, BinaryIO, Protocol, TypeAlias, runtime_checkable
+from typing import Any, BinaryIO, Protocol, runtime_checkable
 
 from dms.domain.models import DocumentMetadata, DocumentPartition, DocumentStatus
 from dms.sdk.errors import AccessDeniedError, ValidationError
@@ -95,9 +95,7 @@ class AccessContext:
     def __post_init__(self) -> None:
         for field_name in ("subject", "user_id", "tenant"):
             value = getattr(self, field_name)
-            if value is not None and (
-                not isinstance(value, str) or not value.strip()
-            ):
+            if value is not None and (not isinstance(value, str) or not value.strip()):
                 raise ValueError(
                     f"{field_name} must be a non-empty string when provided"
                 )
@@ -108,7 +106,9 @@ class AccessContext:
             try:
                 values = frozenset(raw_values)
             except TypeError as exc:
-                raise ValueError(f"{field_name} must be a collection of strings") from exc
+                raise ValueError(
+                    f"{field_name} must be a collection of strings"
+                ) from exc
             if any(not isinstance(value, str) or not value.strip() for value in values):
                 raise ValueError(f"{field_name} must contain non-empty strings")
             object.__setattr__(self, field_name, values)
@@ -150,7 +150,7 @@ class AsyncDocumentAccessPolicy(Protocol):
     ) -> bool: ...
 
 
-AccessPolicy: TypeAlias = DocumentAccessPolicy | AsyncDocumentAccessPolicy
+AccessPolicy = DocumentAccessPolicy | AsyncDocumentAccessPolicy
 
 
 def _project_access_metadata(
@@ -195,10 +195,12 @@ def _enforce_access(
             metadata=projected,
         )
         if inspect.isawaitable(allowed):
+            if inspect.iscoroutine(allowed):
+                allowed.close()
             raise TypeError("synchronous access policy returned an awaitable")
     except Exception as exc:  # noqa: BLE001 - isolate host policy failures
         _raise_access_denied(metadata, cause=exc)
-    if not allowed:
+    if allowed is not True:
         _raise_access_denied(metadata)
 
 
@@ -231,7 +233,7 @@ async def _enforce_access_async(
             allowed = await allowed
     except Exception as exc:  # noqa: BLE001 - isolate host policy failures
         _raise_access_denied(metadata, cause=exc)
-    if not allowed:
+    if allowed is not True:
         _raise_access_denied(metadata)
 
 

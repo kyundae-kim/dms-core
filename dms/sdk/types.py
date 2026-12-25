@@ -9,6 +9,7 @@ from datetime import UTC, datetime
 from enum import StrEnum
 from typing import Any, BinaryIO, Self
 
+from dms._async import complete_on_cancel
 from dms.domain.models import (
     DocumentMetadata,
     DocumentPartition,
@@ -235,6 +236,7 @@ class AsyncDocumentContentStream:
     _async_close_callback: Callable[[], Awaitable[object] | object] | None = None
     chunk_size: int = 65536
     _closed: bool = False
+    _close_task: asyncio.Task[None] | None = field(default=None, init=False, repr=False)
 
     @property
     def content_type(self) -> str:
@@ -284,7 +286,9 @@ class AsyncDocumentContentStream:
                 raise ValueError("chunk_size must be positive")
             while True:
                 if self._source is not None:
-                    chunk = await asyncio.to_thread(self._source.stream.read, size)
+                    chunk = await complete_on_cancel(
+                        asyncio.to_thread(self._source.stream.read, size)
+                    )
                 else:
                     chunk = self._async_stream.read(size)
                     if inspect.isawaitable(chunk):
@@ -303,40 +307,26 @@ class AsyncDocumentContentStream:
                     raise
 
     async def aclose(self) -> None:
+        async def close_source() -> None:
+            try:
+                if self._source is not None:
+                    await asyncio.to_thread(self._source.close)
+                    return
+                close = self._async_close_callback or getattr(
+                    self._async_stream, "close", None
+                )
+                if close is not None:
+                    result = close()
+                    if inspect.isawaitable(result):
+                        await result
+            finally:
+                self._closed = True
+
         if self._closed:
             return
-
-        async def close_source() -> None:
-            if self._source is not None:
-                await asyncio.to_thread(self._source.close)
-                return
-            if self._async_close_callback is not None:
-                result = self._async_close_callback()
-                if inspect.isawaitable(result):
-                    await result
-                return
-            close = getattr(self._async_stream, "close", None)
-            if close is not None:
-                result = close()
-                if inspect.isawaitable(result):
-                    await result
-
-        close_task = asyncio.create_task(close_source())
-        try:
-            await asyncio.shield(close_task)
-        except asyncio.CancelledError as cancellation:
-            try:
-                await close_task
-            except BaseException as cleanup_error:  # noqa: BLE001 - preserve cancellation
-                cancellation.add_note(
-                    "async document stream cleanup failed while cancellation "
-                    f"was pending: {cleanup_error!r}"
-                )
-            else:
-                self._closed = True
-            raise
-        else:
-            self._closed = True
+        if self._close_task is None:
+            self._close_task = asyncio.create_task(close_source())
+        await complete_on_cancel(self._close_task)
 
 
 @dataclass(slots=True, kw_only=True)

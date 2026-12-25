@@ -375,11 +375,13 @@ class DocumentService(_LoggingMixin):
             ) from exc
 
         def close_stream() -> None:
-            if hasattr(stored_stream.stream, "close"):
-                stored_stream.stream.close()
-            release_conn = getattr(stored_stream.stream, "release_conn", None)
-            if release_conn is not None:
-                release_conn()
+            try:
+                if hasattr(stored_stream.stream, "close"):
+                    stored_stream.stream.close()
+            finally:
+                release_conn = getattr(stored_stream.stream, "release_conn", None)
+                if release_conn is not None:
+                    release_conn()
 
         self._log_info(
             "document.content_stream.succeeded",

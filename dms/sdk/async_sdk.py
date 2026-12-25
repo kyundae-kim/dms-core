@@ -3,8 +3,9 @@ from __future__ import annotations
 import asyncio
 from collections.abc import AsyncIterator, Awaitable, Callable
 from pathlib import Path
-from typing import Any, BinaryIO, TypeVar
+from typing import Any, BinaryIO
 
+from dms._async import complete_on_cancel
 from dms.domain.interfaces import (
     AsyncMetadataStore,
     AsyncObjectStore,
@@ -31,22 +32,6 @@ from dms.sdk.types import (
     UploadDocumentStreamRequest,
     UploadOperationResult,
 )
-
-_ResultT = TypeVar("_ResultT")
-
-
-async def _run_blocking(
-    operation: Callable[..., _ResultT],
-    *args: object,
-    **kwargs: object,
-) -> _ResultT:
-    """Run blocking work off-loop and finish it before propagating cancellation."""
-    task = asyncio.create_task(asyncio.to_thread(operation, *args, **kwargs))
-    try:
-        return await asyncio.shield(task)
-    except asyncio.CancelledError:
-        await task
-        raise
 
 
 async def _iterate_document_pages(
@@ -177,20 +162,14 @@ class AsyncDocumentManagementSDK:
                     await result
             self._initialized = True
 
-    async def _run_sync(
-        self,
-        operation: Callable[..., _ResultT],
-        *args: object,
-        **kwargs: object,
-    ) -> _ResultT:
-        return await _run_blocking(operation, *args, **kwargs)
-
     async def _call(self, method_name: str, *args: object, **kwargs: object) -> object:
         await self._ensure_ready()
         if self._async_core is not None:
             return await getattr(self._async_core, method_name)(*args, **kwargs)
         assert self._sdk is not None
-        return await self._run_sync(getattr(self._sdk, method_name), *args, **kwargs)
+        return await complete_on_cancel(
+            asyncio.to_thread(getattr(self._sdk, method_name), *args, **kwargs)
+        )
 
     async def upload_document(
         self,

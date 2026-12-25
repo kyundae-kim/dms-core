@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterator
+from contextlib import suppress
 from io import BytesIO
 from pathlib import Path
 from typing import Any
@@ -9,6 +9,7 @@ from typing import Any
 from minio import Minio
 from minio.error import S3Error
 
+from dms._async import complete_on_cancel
 from dms.domain.interfaces import (
     AsyncStoredObjectStream,
     PutObjectRequest,
@@ -70,69 +71,16 @@ class MinioObjectStore:
         return request.storage_key
 
     def get_object(self, document_id: str, storage_key: str) -> StoredObject:
-        stat = self._client.stat_object(self._bucket_name, storage_key)
-        response = self._client.get_object(self._bucket_name, storage_key)
-        try:
-            content = response.data if hasattr(response, "data") else response.read()
-        finally:
-            if hasattr(response, "close"):
-                response.close()
-            if hasattr(response, "release_conn"):
-                response.release_conn()
-
-        filename, checksum, content_type = self._object_attributes(
-            stat, response, storage_key
-        )
-        size = getattr(stat, "size", len(content))
-
-        return StoredObject(
-            document_id=document_id,
-            storage_key=storage_key,
-            content=content,
-            content_type=content_type,
-            filename=filename,
-            size=size,
-            checksum=checksum,
+        return _download_object(
+            self._client, self._bucket_name, document_id, storage_key
         )
 
     def get_object_stream(
         self, document_id: str, storage_key: str
     ) -> StoredObjectStream:
-        stat = self._client.stat_object(self._bucket_name, storage_key)
-        response = self._client.get_object(self._bucket_name, storage_key)
-
-        filename, checksum, content_type = self._object_attributes(
-            stat, response, storage_key
+        return _open_object_stream(
+            self._client, self._bucket_name, document_id, storage_key
         )
-        size = getattr(stat, "size", None)
-        if size is None:
-            size = getattr(response, "length", None)
-        if size is None:
-            raise ValueError(
-                f"Object size is unavailable for stream download: {storage_key}"
-            )
-
-        return StoredObjectStream(
-            document_id=document_id,
-            storage_key=storage_key,
-            stream=response,
-            content_type=content_type,
-            filename=filename,
-            size=size,
-            checksum=checksum,
-        )
-
-    @staticmethod
-    def _object_attributes(
-        stat: Any, response: Any, storage_key: str
-    ) -> tuple[str, str | None, str]:
-        metadata = getattr(stat, "metadata", {}) or {}
-        filename = Path(storage_key).name
-        checksum = metadata.get("checksum") or metadata.get("X-Amz-Meta-Checksum")
-        content_type = getattr(response, "headers", {}).get(
-            "Content-Type", "application/octet-stream"
-        )
-        return filename, checksum, content_type
 
     def delete_object(self, document_id: str, storage_key: str) -> None:
         self._client.remove_object(self._bucket_name, storage_key)
@@ -146,14 +94,7 @@ class MinioObjectStore:
 
     def _clear_prefix(self, prefix: str) -> int:
         removed = 0
-        object_names = [
-            item.object_name
-            for item in self._client.list_objects(
-                self._bucket_name,
-                prefix=prefix,
-                recursive=True,
-            )
-        ]
+        object_names = _list_object_names(self._client, self._bucket_name, prefix)
         failures: list[Exception] = []
         for object_name in object_names:
             try:
@@ -207,27 +148,7 @@ class AsyncMinioObjectStore:
         **kwargs: object,
     ) -> object:
         callback = getattr(self._client, method_name)
-        return await asyncio.to_thread(callback, *args, **kwargs)
-
-    async def _iter_objects(self, prefix: str) -> AsyncIterator[object]:
-        iterator = iter(
-            await asyncio.to_thread(
-                self._client.list_objects,
-                self._bucket_name,
-                prefix=prefix,
-                recursive=True,
-            )
-        )
-        try:
-            while True:
-                item = await asyncio.to_thread(next, iterator, _ITERATION_END)
-                if item is _ITERATION_END:
-                    return
-                yield item
-        finally:
-            close = getattr(iterator, "close", None)
-            if close is not None:
-                await asyncio.to_thread(close)
+        return await complete_on_cancel(asyncio.to_thread(callback, *args, **kwargs))
 
     async def initialize(self) -> None:
         if self._initialized:
@@ -278,38 +199,14 @@ class AsyncMinioObjectStore:
         return request.storage_key
 
     async def get_object(self, document_id: str, storage_key: str) -> StoredObject:
-        stat = await self._call_client(
-            "stat_object",
-            self._bucket_name,
-            storage_key,
-        )
-        response = await self._call_client(
-            "get_object",
-            self._bucket_name,
-            storage_key,
-        )
-        try:
-            content = getattr(response, "data", None)
-            if not isinstance(content, bytes):
-                content = await _read_async_response(
-                    response,
-                )
-        finally:
-            await _close_async_response(response)
-
-        filename, checksum, content_type = MinioObjectStore._object_attributes(
-            stat,
-            response,
-            storage_key,
-        )
-        return StoredObject(
-            document_id=document_id,
-            storage_key=storage_key,
-            content=content,
-            content_type=content_type,
-            filename=filename,
-            size=getattr(stat, "size", len(content)),
-            checksum=checksum,
+        return await complete_on_cancel(
+            asyncio.to_thread(
+                _download_object,
+                self._client,
+                self._bucket_name,
+                document_id,
+                storage_key,
+            )
         )
 
     async def get_object_stream(
@@ -317,44 +214,32 @@ class AsyncMinioObjectStore:
         document_id: str,
         storage_key: str,
     ) -> AsyncStoredObjectStream:
-        stat = await self._call_client(
-            "stat_object",
-            self._bucket_name,
-            storage_key,
+        async def close_stream(stored: StoredObjectStream) -> None:
+            await asyncio.to_thread(_close_response, stored.stream)
+
+        stored = await complete_on_cancel(
+            asyncio.to_thread(
+                _open_object_stream,
+                self._client,
+                self._bucket_name,
+                document_id,
+                storage_key,
+            ),
+            discard=close_stream,
         )
-        response = await self._call_client(
-            "get_object",
-            self._bucket_name,
-            storage_key,
-        )
-        filename, checksum, content_type = MinioObjectStore._object_attributes(
-            stat,
-            response,
-            storage_key,
-        )
-        size = getattr(stat, "size", None)
-        if size is None:
-            size = getattr(response, "content_length", None)
-        if size is None:
-            size = getattr(response, "length", None)
-        if size is None:
-            await _close_async_response(response)
-            raise ValueError(
-                f"Object size is unavailable for stream download: {storage_key}"
-            )
 
         async def close_response() -> None:
-            await _close_async_response(response)
+            await close_stream(stored)
 
         return AsyncStoredObjectStream(
             document_id=document_id,
             storage_key=storage_key,
-            stream=_AsyncSyncResponseStream(response),
-            content_type=content_type,
-            filename=filename,
-            size=size,
+            stream=_AsyncSyncResponseStream(stored.stream),
+            content_type=stored.content_type,
+            filename=stored.filename,
+            size=stored.size,
             close_callback=close_response,
-            checksum=checksum,
+            checksum=stored.checksum,
         )
 
     async def delete_object(self, document_id: str, storage_key: str) -> None:
@@ -371,7 +256,11 @@ class AsyncMinioObjectStore:
         return await self._clear_prefix(partition_storage_prefix(partition))
 
     async def _clear_prefix(self, prefix: str) -> int:
-        object_names = [item.object_name async for item in self._iter_objects(prefix)]
+        object_names = await complete_on_cancel(
+            asyncio.to_thread(
+                _list_object_names, self._client, self._bucket_name, prefix
+            )
+        )
         removed = 0
         failures: list[Exception] = []
         for object_name in object_names:
@@ -413,7 +302,102 @@ class AsyncMinioObjectStore:
         return True
 
 
-_ITERATION_END = object()
+def _list_object_names(client: Minio, bucket_name: str, prefix: str) -> list[str]:
+    objects = client.list_objects(bucket_name, prefix=prefix, recursive=True)
+    try:
+        return [item.object_name for item in objects]
+    finally:
+        close = getattr(objects, "close", None)
+        if close is not None:
+            close()
+
+
+def _download_object(
+    client: Minio, bucket_name: str, document_id: str, storage_key: str
+) -> StoredObject:
+    stat = client.stat_object(bucket_name, storage_key)
+    response = client.get_object(bucket_name, storage_key)
+    try:
+        content = getattr(response, "data", None)
+        if not isinstance(content, bytes):
+            read = getattr(response, "read", None)
+            if read is None:
+                read = getattr(getattr(response, "content", None), "read", None)
+            if read is None:
+                raise TypeError("object response does not provide read()")
+            content = read()
+            if not isinstance(content, bytes):
+                raise TypeError("object response read() must return bytes")
+        filename, checksum, content_type = _object_attributes(
+            stat, response, storage_key
+        )
+    finally:
+        _close_response(response)
+    return StoredObject(
+        document_id=document_id,
+        storage_key=storage_key,
+        content=content,
+        content_type=content_type,
+        filename=filename,
+        size=getattr(stat, "size", len(content)),
+        checksum=checksum,
+    )
+
+
+def _open_object_stream(
+    client: Minio, bucket_name: str, document_id: str, storage_key: str
+) -> StoredObjectStream:
+    stat = client.stat_object(bucket_name, storage_key)
+    response = client.get_object(bucket_name, storage_key)
+    try:
+        filename, checksum, content_type = _object_attributes(
+            stat, response, storage_key
+        )
+        size = getattr(stat, "size", None)
+        if size is None:
+            size = getattr(response, "content_length", None)
+        if size is None:
+            size = getattr(response, "length", None)
+        if size is None:
+            raise ValueError(
+                f"Object size is unavailable for stream download: {storage_key}"
+            )
+    except BaseException:
+        with suppress(Exception):
+            _close_response(response)
+        raise
+    return StoredObjectStream(
+        document_id=document_id,
+        storage_key=storage_key,
+        stream=response,
+        content_type=content_type,
+        filename=filename,
+        size=size,
+        checksum=checksum,
+    )
+
+
+def _object_attributes(
+    stat: Any, response: Any, storage_key: str
+) -> tuple[str, str | None, str]:
+    metadata = getattr(stat, "metadata", {}) or {}
+    filename = Path(storage_key).name
+    checksum = metadata.get("checksum") or metadata.get("X-Amz-Meta-Checksum")
+    content_type = getattr(response, "headers", {}).get(
+        "Content-Type", "application/octet-stream"
+    )
+    return filename, checksum, content_type
+
+
+def _close_response(response: object) -> None:
+    try:
+        close = getattr(response, "close", None)
+        if close is not None:
+            close()
+    finally:
+        release_conn = getattr(response, "release_conn", None)
+        if release_conn is not None:
+            release_conn()
 
 
 class _AsyncSyncResponseStream:
@@ -422,28 +406,4 @@ class _AsyncSyncResponseStream:
 
     async def read(self, size: int = -1) -> bytes:
         read = self._response.read  # type: ignore[attr-defined]
-        return await asyncio.to_thread(read, size)
-
-
-async def _read_async_response(
-    response: object,
-) -> bytes:
-    read = getattr(response, "read", None)
-    if read is None:
-        read = getattr(getattr(response, "content", None), "read", None)
-    if read is None:
-        raise TypeError("async object response does not provide read()")
-    content = await asyncio.to_thread(read)
-    if not isinstance(content, bytes):
-        raise TypeError("async object response read() must return bytes")
-    return content
-
-
-async def _close_async_response(
-    response: object,
-) -> None:
-    for method_name in ("close", "release_conn"):
-        callback = getattr(response, method_name, None)
-        if callback is None:
-            continue
-        await asyncio.to_thread(callback)
+        return await complete_on_cancel(asyncio.to_thread(read, size))

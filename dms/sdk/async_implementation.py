@@ -11,6 +11,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, BinaryIO, TypeVar
 
+from dms._async import complete_on_cancel
 from dms.domain.interfaces import (
     AsyncMetadataStore,
     AsyncObjectStore,
@@ -178,41 +179,48 @@ class AsyncDocumentManagementCore(_LoggingMixin):
         partition: DocumentPartition,
         access_context: AccessContext | None = None,
     ) -> UploadDocumentResult:
-        _validate_partition(partition)
-        await self._require_access("upload", access_context, None)
-        source_path = Path(path)
-        resolved_filename = source_path.name if filename is None else filename
-        resolved_content_type = (
-            content_type
-            if content_type is not None
-            else (
-                mimetypes.guess_type(resolved_filename)[0] or "application/octet-stream"
+        async def close_stream(stream: BinaryIO) -> None:
+            await asyncio.to_thread(stream.close)
+
+        async def upload() -> UploadDocumentResult:
+            _validate_partition(partition)
+            await self._require_access("upload", access_context, None)
+            source_path = Path(path)
+            resolved_filename = source_path.name if filename is None else filename
+            resolved_content_type = (
+                content_type
+                if content_type is not None
+                else mimetypes.guess_type(resolved_filename)[0]
+                or "application/octet-stream"
             )
-        )
-        try:
-            size = (await asyncio.to_thread(source_path.stat)).st_size
-            stream = await asyncio.to_thread(source_path.open, "rb")
             try:
-                return await self.upload_document_stream(
-                    UploadDocumentStreamRequest(
-                        stream=stream,
-                        size=size,
-                        filename=resolved_filename,
-                        content_type=resolved_content_type,
-                        document_id=document_id,
-                        metadata=metadata,
-                        created_by=created_by,
-                    ),
-                    partition=partition,
-                    access_context=access_context,
+                size = (await asyncio.to_thread(source_path.stat)).st_size
+                stream = await complete_on_cancel(
+                    asyncio.to_thread(source_path.open, "rb"),
+                    discard=close_stream,
                 )
-            finally:
-                await asyncio.to_thread(stream.close)
-        except OSError as exc:
-            raise StorageError(
-                f"Failed to read document file: {source_path}",
-                document_id=document_id,
-            ) from exc
+                try:
+                    return await self._uploads.upload_document_stream(
+                        UploadDocumentStreamRequest(
+                            stream=stream,
+                            size=size,
+                            filename=resolved_filename,
+                            content_type=resolved_content_type,
+                            document_id=document_id,
+                            metadata=metadata,
+                            created_by=created_by,
+                        ),
+                        partition=partition,
+                    )
+                finally:
+                    await complete_on_cancel(close_stream(stream))
+            except OSError as exc:
+                raise StorageError(
+                    f"Failed to read document file: {source_path}",
+                    document_id=document_id,
+                ) from exc
+
+        return await self._run_observed("upload", upload, document_id=document_id)
 
     async def upload_document_stream(
         self,
