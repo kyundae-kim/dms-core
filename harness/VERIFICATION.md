@@ -1,6 +1,60 @@
 # DMS Core 검증 기록
 
-## 기준선
+## 2026-12-26 동기 전용 전환 결과
+
+| 검증 | 결과 |
+| --- | --- |
+| 기준선 `8a72fbd` | 기본 테스트 194개, Compose 전체 테스트 206개 통과 |
+| `uv run --no-project python -m pytest test_dms -m 'not integration' -q` | 159 통과, 통합 8 제외 |
+| Compose `app`에서 `uv run --no-project python -m pytest test_dms -m integration -v` | 실제 PostgreSQL·SQLite·MinIO 통합 8개 통과 |
+| 깨끗한 Compose `app`에서 `uv run --no-project python -m pytest test_dms -q` | 167 통과, 건너뛴 테스트 0 |
+| 외부 서비스 네트워크를 분리한 `app`에서 동일 통합 테스트 | 통합 8개 모두 저장소 접속 불가 사유와 함께 건너뜀 |
+| `ruff check dms test_dms`, `ruff format --check dms test_dms` | 통과, Python 파일 44개 형식 확인 |
+| `uv lock --check`, `git diff --check`, 문서 링크와 Python 예제 구문 | 통과 |
+| 소스와 wheel 검사 | 런타임 모듈 20개를 검사해 비동기 실행 구문·모듈 제거를 확인했다. wheel을 별도 Python 3.14 환경에 설치하고 드라이버·동기 SDK 계약과 SQLite·MinIO 등록·재생·목록·스트림·초기화를 실행했다. |
+| Compose 서비스 | Python 3.14.10의 `app`, PostgreSQL 17.5와 MinIO의 `healthy`, pgAdmin의 UI 응답을 확인했다. |
+
+### Acceptance Criteria
+
+| 기준 | 판정 | 확인한 동작 |
+| --- | --- | --- |
+| 동기 전용 공개 경계 | 충족 | 비동기 공개 export와 구현·어댑터 제거, 동기 `AccessPolicy` 별칭, wheel 설치 및 동기 API 실행 |
+| 1.1 저장소 주입과 소유권 | 충족 | SQLite·PostgreSQL 엔진과 MinIO client 주입, 버킷 생성·재사용, 초기화 뒤 버킷 보존 |
+| 1.2 스트림 정리 | 충족 | 컨텍스트 종료, 완독, 읽기 예외 및 명시적 조기 종료 시 정리, 호출자 입력·출력 소유권 |
+| 2.1 필수 파티션 및 교차 파티션 오류 | 충족 | 동일 `browser-team`의 개인·그룹 격리, 단건 조회·삭제의 교차 파티션 오류 |
+| 2.2 접근 제어 | 충족 | 호출별 정책, 잘못된 판정과 예외를 `AccessDeniedError`로 반환, 거부 시 본문·문서 정보·출력 변경 방지 |
+| 3.1 등록 크기와 실패 정리 | 충족 | 파일·바이트·스트림에 공통 상한 적용, 실제 MinIO에서 조기 EOF·여분 본문 정리, 메타데이터 저장 실패 보상 |
+| 3.2 전역 중복과 ID | 충족 | 저장소 증가 ID와 전역 중복 확인, 동시 중복 등록 뒤 성공한 요청의 본문 보존 |
+| 3.3 영속 멱등성 | 충족 | 파티션별 작업 기록, 진행 중·충돌 구분, 전환 전 기록으로 완료 결과 재생 |
+| 4.1 목록 및 커서 | 충족 | 파티션 우선, 복합 내림차순, 페이지 크기 및 커서 조건·최종 `next_cursor` 확인 |
+| 4.2 관리 키와 삭제 은닉 | 충족 | 공개 메타데이터 키 제외, 관리 메타데이터 조회, 삭제 상태 본문의 `DocumentDeletedError` 확인 |
+| 4.3 삭제와 부분 실패 상태 | 충족 | 논리·완전 삭제, 저장소별 실패에서 `FAILED`·`DELETING` 보존, 실제 PostgreSQL 상태와 MinIO 목록 확인 |
+| 5.1 초기화 범위 | 충족 | 파티션·전체·빈 범위, 고아 객체 정리, 범위 외 객체 보존 |
+| 5.2 초기화 부분 실패 | 충족 | 객체 삭제 실패 주입 후 나머지 삭제, 실패 저장소·건수와 `ready_for_data_load=False` 확인, 재시도 성공 |
+| 5.3 점검과 복구 | 충족 | 미완료 삭제·누락·고아 확인, 미리보기·항목별 결과, 다른 파티션의 계획 거부 및 상태 재검증 |
+
+### 전환 전 데이터와 브라우저
+
+화면 증거는 작업 공간의 로컬 `evidence/`에 보관했다.
+
+- `8a72fbd`의 비동기 팩터리로 PostgreSQL의 `dms_sync_check` 스키마와 MinIO의 `dms-sync-browser` 버킷에 개인 문서 ID `1`을 등록했다. 현재 동기 SDK에서 같은 ID와 저장 키로 본문을 읽었고, 같은 요청의 영속 작업은 `created=False`로 재생됐다.
+- Chromium 161.0.8219.4의 MinIO 콘솔에서 기존 개인 본문 `legacy-personal.txt`와 새 그룹 본문 `browser-group.txt`를 각각 다운로드해 41바이트 원본과 대조했다. 버킷 헤더 집계가 1개였으므로 파티션별 목록과 개별 다운로드를 직접 확인했다. [MinIO 화면](../evidence/minio-sync-partitions.png)
+- 같은 브라우저의 pgAdmin Query Tool에서 `document_metadata` 결과를 조회했다. 같은 식별값의 개인·그룹 `available` 2행, 본문 누락을 표시한 `failed` 1행, 논리 삭제와 복구의 `deleted` 2행을 확인했다. 완전 삭제 및 고아 문서 행은 결과에서 제외됐다. [pgAdmin 화면](../evidence/pgadmin-sync-document-states.png)
+
+### 실제 저장소 초기화와 부분 실패
+
+| 범위 | 문서 정보 삭제 | 본문 삭제 | 업로드 작업 삭제 | 적재 준비 |
+| --- | ---: | ---: | ---: | --- |
+| 개인 파티션 | 4 | 1 | 1 | 가능 |
+| 전체 범위 | 1 | 2 | 0 | 가능 |
+| 빈 범위 | 0 | 0 | 0 | 가능 |
+| 객체 일부 삭제 실패 | 1 | 1 | 1 | 불가 |
+
+개인 파티션 초기화 후 그룹 본문을 다시 읽었다. 전체 초기화에서는 `documents/`의 고아 객체를 제거하고, 범위 밖의 객체를 보존했다. 일부 객체 실패 시 `failed_stores`는 `objects`였으며 재시도로 남은 객체 1개를 삭제했다.
+
+## 2026-12-25 검증 이력
+
+### 기준선
 
 | 검증 | 결과 |
 | --- | --- |
@@ -10,7 +64,7 @@
 | `uv run --no-project ruff format --check dms test_dms` | 포맷 차이 4개 파일 |
 | Docker Engine 및 Compose | 각각 29.10.2-3, 5.8.1. 개발 Compose 구성에서 `app`, `minio`, `postgres`, `pgadmin` 확인 |
 
-## 재현
+### 재현
 
 | 검증 | 기준선 결과 |
 | --- | --- |
@@ -21,7 +75,7 @@
 | 비동기 회귀 테스트를 기준선에서 실행 | 4건 실패. 파일·MinIO 응답 획득 중 취소 시 자원 미정리와 동기 `response.data`의 이벤트 루프 실행 재현 |
 | 깨끗한 Docker 의존성 설치 | SQLAlchemy 2.1의 비동기 import에서 `greenlet` 누락. `sqlalchemy[asyncio]`로 해결 |
 
-## 최종 명령 결과
+### 최종 명령 결과
 
 | 명령 또는 환경 | 결과 |
 | --- | --- |
@@ -36,7 +90,7 @@
 
 Docker의 Python은 3.14.10이었다. Compose에서 PostgreSQL 17.5와 MinIO는 `healthy`, pgAdmin과 `app`은 `Up` 상태를 확인했다. Docker의 pytest-asyncio 1.5.0은 fixture loop scope 기본값 변경 예정 경고를 표시했다.
 
-## Acceptance Criteria 판정
+### Acceptance Criteria 판정
 
 | 기준 | 판정 | 근거 |
 | --- | --- | --- |
@@ -54,12 +108,12 @@ Docker의 Python은 3.14.10이었다. Compose에서 PostgreSQL 17.5와 MinIO는 
 | 5.2 초기화 부분 실패 | 충족 | 실제 저장소의 객체 삭제 실패 주입으로 세 저장소별 건수, `failed_stores` 및 `ready_for_data_load=False` 확인 후 재시도 성공 |
 | 5.3 점검, 미리보기 및 복구 | 충족 | 누락·고아·미완료 삭제의 실제 점검, 파티션이 다른 계획의 거부, 일괄 계획 재검증 및 항목별 결과 테스트 |
 
-## 브라우저 결과
+### 브라우저 결과
 
 - Chromium 161.0.8219.4에서 MinIO의 `group`·`personal` 객체 경로를 열었다. `browser-group.txt` 31바이트와 `browser-personal.txt` 33바이트를 UI에서 다운로드해 SDK 입력과 비교했다. 삭제·복구·누락·고아 예제의 제거된 본문은 개인 경로에서 조회되지 않았다. [MinIO 화면](../evidence/minio-partitions.png)
 - pgAdmin Query Tool에서 `dms_goal_browser.document_metadata`의 문서 ID·파티션 종류·파티션 식별값·상태를 조회했다. `available` 2건, `failed` 1건, `deleted` 2건을 확인했고 완전 삭제 및 고아 예제의 행은 결과에 없었다. [pgAdmin 화면](../evidence/pgadmin-document-states.png)
 
-## 실제 저장소 초기화 결과
+### 실제 저장소 초기화 결과
 
 | 시나리오 | 문서 정보 | 본문 | 업로드 작업 | 적재 준비 |
 | --- | ---: | ---: | ---: | --- |

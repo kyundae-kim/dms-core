@@ -5,7 +5,6 @@ from dataclasses import fields
 from io import BytesIO
 
 import dms
-from dms.sdk.async_sdk import AsyncDocumentManagementSDK
 from dms.sdk.implementation import DefaultDocumentManagementSDK
 from test_dms.sdk_test_support import (
     DEFAULT_PARTITION,
@@ -42,13 +41,10 @@ def test_public_upload_surface_excludes_unknown_bounded_and_async_input_streams(
         "DmsOperationContext",
     }.isdisjoint(vars(dms))
     canonical_uploads = {"upload_document", "upload_file", "upload_document_stream"}
-    for sdk_type in (
-        DefaultDocumentManagementSDK,
-        AsyncDocumentManagementSDK,
-    ):
-        assert "scoped" not in vars(sdk_type)
-        assert _REMOVED_METHODS.isdisjoint(vars(sdk_type))
-        assert canonical_uploads <= set(vars(sdk_type))
+    sdk_methods = vars(DefaultDocumentManagementSDK)
+    assert "scoped" not in sdk_methods
+    assert _REMOVED_METHODS.isdisjoint(sdk_methods)
+    assert canonical_uploads <= sdk_methods.keys()
 
 
 def test_known_size_stream_request_has_only_the_minimal_stream_contract() -> None:

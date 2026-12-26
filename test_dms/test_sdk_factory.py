@@ -9,11 +9,7 @@ from sqlalchemy import inspect as sqlalchemy_inspect
 import dms
 from dms import ConfigurationError
 from dms.infrastructure.metadata.sqlite import SqliteMetadataStore
-from dms.sdk.async_sdk import AsyncDocumentManagementSDK
-from dms.sdk.factory import (
-    AsyncDocumentManagementSDKFactory,
-    DocumentManagementSDKFactory,
-)
+from dms.sdk.factory import DocumentManagementSDKFactory
 from dms.sdk.implementation import DefaultDocumentManagementSDK
 from test_dms.sdk_test_support import (
     DEFAULT_PARTITION,
@@ -71,26 +67,6 @@ def test_factory_reuses_existing_minio_bucket() -> None:
 
     assert minio_client.bucket_exists_calls == ["documents"]
     assert minio_client.make_bucket_calls == []
-
-
-def test_sync_factory_does_not_expose_async_creation() -> None:
-    assert not hasattr(DocumentManagementSDKFactory, "create_async")
-
-
-def test_sdk_can_be_built_with_sync_and_async_facades() -> None:
-    sdk = DefaultDocumentManagementSDK(
-        metadata_store=CursorMemoryStore(),
-        object_store=StreamMemoryObjectStore(),
-    )
-    async_sdk = AsyncDocumentManagementSDK(
-        DefaultDocumentManagementSDK(
-            metadata_store=CursorMemoryStore(),
-            object_store=StreamMemoryObjectStore(),
-        )
-    )
-
-    assert sdk._metadata_store.__class__.__name__ == "CursorMemoryStore"
-    assert isinstance(async_sdk, AsyncDocumentManagementSDK)
 
 
 def test_factory_rejects_blank_bucket_before_adapter_assembly() -> None:
@@ -163,7 +139,7 @@ def test_sdk_accepts_observer_and_access_policy_surface() -> None:
     assert "access_policy" in inspect.signature(DefaultDocumentManagementSDK).parameters
 
 
-def test_factories_forward_host_access_policy() -> None:
+def test_factory_forwards_host_access_policy() -> None:
     class AllowPolicy:
         def allows(self, *, operation, context, metadata) -> bool:
             del operation, context, metadata
@@ -178,10 +154,6 @@ def test_factories_forward_host_access_policy() -> None:
     ).create()
 
     assert sdk._access_policy is policy
-    assert (
-        "access_policy"
-        in inspect.signature(AsyncDocumentManagementSDKFactory).parameters
-    )
 
 
 def test_sdk_preserves_falsey_injected_operation_store() -> None:

@@ -185,50 +185,6 @@ def test_partition_reset_preserves_other_partition() -> None:
     ]
 
 
-@pytest.mark.asyncio
-async def test_async_data_reset_operations_match_sync_contract() -> None:
-    sdk = dms.AsyncDocumentManagementSDK(
-        dms.DefaultDocumentManagementSDK(
-            metadata_store=CursorMemoryStore(),
-            object_store=StreamMemoryObjectStore(),
-        )
-    )
-    await sdk.upload_document(
-        dms.UploadDocumentRequest(
-            document_id="async-document",
-            content=b"payload",
-            filename="async.txt",
-            content_type="text/plain",
-        ),
-        partition=DEFAULT_PARTITION,
-    )
-    group = dms.DocumentPartition.group("async-group")
-    await sdk.upload_document(
-        dms.UploadDocumentRequest(
-            document_id="async-group-document",
-            content=b"group-payload",
-            filename="group.txt",
-            content_type="text/plain",
-        ),
-        partition=group,
-    )
-
-    partition_result = await sdk.initialize_partition_for_data_load(
-        partition=DEFAULT_PARTITION
-    )
-
-    assert partition_result.ready_for_data_load is True
-    assert partition_result.metadata_deleted == 1
-    assert (await sdk.list_documents(partition=DEFAULT_PARTITION)).items == []
-    assert [
-        item.document_id for item in (await sdk.list_documents(partition=group)).items
-    ] == ["async-group-document"]
-
-    global_result = await sdk.initialize_for_data_load()
-    assert global_result.metadata_deleted == 1
-    assert (await sdk.list_documents(partition=group)).items == []
-
-
 def test_data_reset_result_exposes_json_schema() -> None:
     schema = dms.DataResetResult.json_schema()
 

@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import asyncio
 import hashlib
 import logging
 import mimetypes
@@ -10,7 +9,6 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, BinaryIO, TypeVar
 
-from dms._async import complete_on_cancel
 from dms.domain.interfaces import MetadataStore, ObjectStore, UploadOperationStore
 from dms.domain.models import DocumentMetadata, DocumentPartition, DocumentStatus
 from dms.sdk.contracts import (
@@ -25,9 +23,7 @@ from dms.sdk.contracts import (
     build_log_extra,
     partition_operation_scope_prefix,
 )
-from dms.sdk.documents import (
-    DocumentService,
-)
+from dms.sdk.documents import DocumentService
 from dms.sdk.errors import (
     ConsistencyError,
     DataResetError,
@@ -38,7 +34,6 @@ from dms.sdk.errors import (
 )
 from dms.sdk.reconciliation import ReconciliationCoordinator
 from dms.sdk.types import (
-    AsyncDocumentContentStream,
     BatchReconciliationResult,
     DataResetResult,
     DeleteDocumentResult,
@@ -801,31 +796,6 @@ class DefaultDocumentManagementSDK(_LoggingMixin):
             bytes_copied=copied,
             checksum=checksum,
             checksum_verified=checksum_verified,
-        )
-
-    async def get_document_content_async_stream(
-        self,
-        document_id: str,
-        *,
-        chunk_size: int = 65536,
-        partition: DocumentPartition,
-        access_context: AccessContext | None = None,
-    ) -> AsyncDocumentContentStream:
-        async def close_stream(source: DocumentContentStream) -> None:
-            await asyncio.to_thread(source.close)
-
-        source = await complete_on_cancel(
-            asyncio.to_thread(
-                self.get_document_content_stream,
-                document_id,
-                chunk_size=chunk_size,
-                partition=partition,
-                access_context=access_context,
-            ),
-            discard=close_stream,
-        )
-        return AsyncDocumentContentStream(
-            document_id=document_id, _source=source, chunk_size=chunk_size
         )
 
     def delete_document(

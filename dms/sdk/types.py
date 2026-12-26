@@ -1,15 +1,12 @@
 from __future__ import annotations
 
-import asyncio
-import inspect
-from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
+from collections.abc import Callable, Iterator
 from copy import deepcopy
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from enum import StrEnum
 from typing import Any, BinaryIO, Self
 
-from dms._async import complete_on_cancel
 from dms.domain.models import (
     DocumentMetadata,
     DocumentPartition,
@@ -220,113 +217,6 @@ class DocumentContentStream:
             callback()
         else:
             self.stream.close()
-
-
-@dataclass(slots=True, kw_only=True)
-class AsyncDocumentContentStream:
-    """Async stream supporting both native async and compatibility sources."""
-
-    document_id: str
-    _source: DocumentContentStream | None = None
-    _async_stream: Any = None
-    _content_type: str | None = None
-    _filename: str | None = None
-    _size: int | None = None
-    _checksum: str | None = None
-    _async_close_callback: Callable[[], Awaitable[object] | object] | None = None
-    chunk_size: int = 65536
-    _closed: bool = False
-    _close_task: asyncio.Task[None] | None = field(default=None, init=False, repr=False)
-
-    @property
-    def content_type(self) -> str:
-        return (
-            self._source.content_type
-            if self._source is not None
-            else self._content_type or ""
-        )
-
-    @property
-    def filename(self) -> str:
-        return (
-            self._source.filename if self._source is not None else self._filename or ""
-        )
-
-    @property
-    def size(self) -> int:
-        return self._source.size if self._source is not None else self._size or 0
-
-    @property
-    def checksum(self) -> str | None:
-        return self._source.checksum if self._source is not None else self._checksum
-
-    @property
-    def closed(self) -> bool:
-        return self._closed
-
-    async def __aenter__(self) -> Self:
-        return self
-
-    async def __aexit__(
-        self, exc_type: object, exc_value: object, traceback: object
-    ) -> None:
-        await self.aclose()
-
-    def iter_chunks(self, chunk_size: int | None = None) -> AsyncIterator[bytes]:
-        return self.aiter_chunks_closing(chunk_size)
-
-    async def aiter_chunks_closing(
-        self, chunk_size: int | None = None
-    ) -> AsyncIterator[bytes]:
-        """Iterate content and close this stream on exhaustion, error, or cancellation."""
-        failure: BaseException | None = None
-        try:
-            size = self.chunk_size if chunk_size is None else chunk_size
-            if size <= 0:
-                raise ValueError("chunk_size must be positive")
-            while True:
-                if self._source is not None:
-                    chunk = await complete_on_cancel(
-                        asyncio.to_thread(self._source.stream.read, size)
-                    )
-                else:
-                    chunk = self._async_stream.read(size)
-                    if inspect.isawaitable(chunk):
-                        chunk = await chunk
-                if not chunk:
-                    break
-                yield chunk
-        except BaseException as exc:
-            failure = exc
-            raise
-        finally:
-            try:
-                await self.aclose()
-            except Exception:
-                if failure is None:
-                    raise
-
-    async def aclose(self) -> None:
-        async def close_source() -> None:
-            try:
-                if self._source is not None:
-                    await asyncio.to_thread(self._source.close)
-                    return
-                close = self._async_close_callback or getattr(
-                    self._async_stream, "close", None
-                )
-                if close is not None:
-                    result = close()
-                    if inspect.isawaitable(result):
-                        await result
-            finally:
-                self._closed = True
-
-        if self._closed:
-            return
-        if self._close_task is None:
-            self._close_task = asyncio.create_task(close_source())
-        await complete_on_cancel(self._close_task)
 
 
 @dataclass(slots=True, kw_only=True)

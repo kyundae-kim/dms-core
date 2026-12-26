@@ -1,7 +1,6 @@
 from __future__ import annotations
 
-import asyncio
-from collections.abc import AsyncIterator, Iterator
+from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
 from dataclasses import replace
@@ -11,16 +10,13 @@ from threading import Barrier, Event
 from uuid import uuid4
 
 import pytest
-import pytest_asyncio
 from minio import Minio
 from sqlalchemy import create_engine, text
 from sqlalchemy.engine import Engine
-from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 
 import dms
 from dms.sdk.contracts import partition_storage_prefix
 from dms.sdk.factory import (
-    AsyncDocumentManagementSDKFactory,
     DocumentManagementSDKFactory,
 )
 from test_dms.sdk_test_support import DEFAULT_PARTITION
@@ -37,10 +33,6 @@ def _integration_bucket_name() -> str:
         "documents".strip().lower(),
     ).strip("-")
     return f"{configured_bucket[:20] or 'dms'}-it-{uuid4().hex}"
-
-
-def _async_postgres_dsn() -> str:
-    return "postgresql+asyncpg://docmesh:postgres@postgres:5432/dms"
 
 
 def _sync_postgres_dsn() -> str:
@@ -72,18 +64,6 @@ def _mismatched_stream_request(size: int) -> dms.UploadDocumentStreamRequest:
         content_type="text/plain",
         document_id=f"length-{size}",
     )
-
-
-async def _clear_bucket_async(client: Minio, bucket_name: str) -> None:
-    if not await asyncio.to_thread(client.bucket_exists, bucket_name):
-        return
-    items = await asyncio.to_thread(
-        lambda: list(client.list_objects(bucket_name, recursive=True))
-    )
-    for item in items:
-        if item.object_name is not None:
-            await asyncio.to_thread(client.remove_object, bucket_name, item.object_name)
-    await asyncio.to_thread(client.remove_bucket, bucket_name)
 
 
 @pytest.fixture()
@@ -141,57 +121,6 @@ def integration_factory() -> Iterator[
         admin_engine.dispose()
 
 
-@pytest_asyncio.fixture()
-async def async_integration_factory() -> AsyncIterator[
-    tuple[AsyncDocumentManagementSDKFactory, Minio, AsyncEngine, str]
-]:
-    schema_name = f"dms_it_{uuid4().hex}"
-    admin_engine = create_async_engine(_async_postgres_dsn(), pool_pre_ping=True)
-    minio_client = Minio(
-        endpoint="minio:9000",
-        access_key="minioadmin",
-        secret_key="minioadmin123",
-        secure=False,
-    )
-    bucket_name = _integration_bucket_name()
-
-    try:
-        async with admin_engine.connect():
-            pass
-        await asyncio.to_thread(minio_client.bucket_exists, bucket_name)
-        async with admin_engine.begin() as connection:
-            await connection.execute(text(f'CREATE SCHEMA "{schema_name}"'))
-    except Exception as exc:  # noqa: BLE001 - skip when external services are unavailable
-        await admin_engine.dispose()
-        pytest.skip(
-            "PostgreSQL and MinIO integration services are unavailable: "
-            f"{type(exc).__name__}"
-        )
-
-    engine = create_async_engine(
-        _async_postgres_dsn(),
-        connect_args={"server_settings": {"search_path": schema_name}},
-        pool_pre_ping=True,
-    )
-    try:
-        yield (
-            AsyncDocumentManagementSDKFactory(
-                engine=engine,
-                minio_client=minio_client,
-                bucket_name=bucket_name,
-            ),
-            minio_client,
-            engine,
-            bucket_name,
-        )
-    finally:
-        await _clear_bucket_async(minio_client, bucket_name)
-        await engine.dispose()
-        async with admin_engine.begin() as connection:
-            await connection.execute(text(f'DROP SCHEMA "{schema_name}" CASCADE'))
-        await admin_engine.dispose()
-
-
 @pytest.fixture()
 def sqlite_factory() -> Iterator[
     tuple[DocumentManagementSDKFactory, Minio, Engine, str]
@@ -246,27 +175,6 @@ def test_factory_rejects_stream_length_mismatch(
     assert request.stream.closed is False
     assert not sdk.list_documents(partition=DEFAULT_PARTITION).items
     assert not list(client.list_objects(bucket, recursive=True))
-
-
-@pytest.mark.parametrize("size", [3, 7])
-async def test_async_factory_rejects_stream_length_mismatch(
-    size: int,
-    async_integration_factory: tuple[
-        AsyncDocumentManagementSDKFactory, Minio, AsyncEngine, str
-    ],
-) -> None:
-    factory, client, _, bucket = async_integration_factory
-    sdk = await factory.create_async()
-    request = _mismatched_stream_request(size)
-
-    with pytest.raises(dms.ValidationError, match="Stream size mismatch"):
-        await sdk.upload_document_stream(request, partition=DEFAULT_PARTITION)
-
-    assert request.stream.closed is False
-    assert not (await sdk.list_documents(partition=DEFAULT_PARTITION)).items
-    assert not await asyncio.to_thread(
-        lambda: list(client.list_objects(bucket, recursive=True))
-    )
 
 
 def test_concurrent_duplicate_keeps_the_committed_document_body(
@@ -466,55 +374,6 @@ def test_sqlite_factory_round_trips_document_through_sqlite_and_minio(
             sdk.hard_delete_document(document_id, partition=DEFAULT_PARTITION)
 
 
-@pytest.mark.asyncio
-async def test_async_factory_round_trips_document_through_postgres_and_minio(
-    async_integration_factory: tuple[
-        AsyncDocumentManagementSDKFactory,
-        Minio,
-        AsyncEngine,
-        str,
-    ],
-) -> None:
-    factory, _, _, _ = async_integration_factory
-    sdk = await factory.create_async()
-    document_id = f"factory-async-{uuid4().hex}"
-    content = b"async factory integration payload"
-
-    try:
-        uploaded = await sdk.upload_document(
-            dms.UploadDocumentRequest(
-                document_id=document_id,
-                content=content,
-                filename="factory-async.txt",
-                content_type="text/plain",
-                metadata={"test": "async-factory-integration"},
-            ),
-            partition=DEFAULT_PARTITION,
-        )
-        metadata = await sdk.get_document_metadata(
-            document_id, partition=DEFAULT_PARTITION
-        )
-        downloaded = await sdk.get_document_content(
-            document_id, partition=DEFAULT_PARTITION
-        )
-        page = await sdk.list_documents(limit=100, partition=DEFAULT_PARTITION)
-        stream = await sdk.get_document_content_stream(
-            document_id, chunk_size=5, partition=DEFAULT_PARTITION
-        )
-        chunks = [chunk async for chunk in stream.aiter_chunks_closing()]
-
-        assert sdk._sdk is None
-        assert uploaded.document_id == document_id
-        assert metadata.document_id == document_id
-        assert metadata.extra_metadata == {"test": "async-factory-integration"}
-        assert downloaded.content == content
-        assert b"".join(chunks) == content
-        assert document_id in {item.document_id for item in page.items}
-    finally:
-        with suppress(dms.DocumentNotFoundError):
-            await sdk.hard_delete_document(document_id, partition=DEFAULT_PARTITION)
-
-
 def test_factory_isolates_personal_and_group_partitions_across_postgres_and_minio(
     integration_factory: tuple[DocumentManagementSDKFactory, Minio, Engine, str],
 ) -> None:
@@ -680,85 +539,3 @@ def test_factory_isolates_personal_and_group_partitions_across_postgres_and_mini
         for partition in (personal_partition, group_partition):
             with suppress(Exception):
                 sdk.clear_partition_data(partition=partition)
-
-
-@pytest.mark.asyncio
-async def test_async_factory_isolates_personal_and_group_partitions_across_postgres_and_minio(
-    async_integration_factory: tuple[
-        AsyncDocumentManagementSDKFactory,
-        Minio,
-        AsyncEngine,
-        str,
-    ],
-) -> None:
-    factory, _, _, _ = async_integration_factory
-    sdk = await factory.create_async()
-    suffix = uuid4().hex
-    personal_partition = dms.DocumentPartition.personal(f"person-{suffix}")
-    group_partition = dms.DocumentPartition.group(f"group-{suffix}")
-
-    try:
-        personal_result = await sdk.upload_document(
-            _upload_request(f"{suffix}-async-personal", b"async personal document"),
-            partition=personal_partition,
-        )
-        group_result = await sdk.upload_document(
-            _upload_request(f"{suffix}-async-group", b"async group document"),
-            partition=group_partition,
-        )
-
-        assert [
-            item.document_id
-            async for item in sdk.iter_documents(partition=personal_partition)
-        ] == [personal_result.document_id]
-        assert [
-            item.document_id
-            async for item in sdk.iter_documents(partition=group_partition)
-        ] == [group_result.document_id]
-        assert (
-            await sdk.get_document_metadata(
-                personal_result.document_id,
-                partition=personal_partition,
-            )
-        ).partition == personal_partition
-
-        with pytest.raises(dms.DocumentNotFoundError):
-            await sdk.get_document_content(
-                personal_result.document_id,
-                partition=group_partition,
-            )
-
-        stream = await sdk.get_document_content_async_stream(
-            personal_result.document_id,
-            chunk_size=5,
-            partition=personal_partition,
-        )
-        try:
-            chunks = [chunk async for chunk in stream.aiter_chunks_closing()]
-        finally:
-            await stream.aclose()
-        assert b"".join(chunks) == b"async personal document"
-
-        reset = await sdk.clear_partition_data(partition=personal_partition)
-
-        assert reset.metadata_deleted == 1
-        assert reset.objects_deleted == 1
-        assert reset.upload_operations_deleted == 0
-        assert [
-            item.document_id
-            async for item in sdk.iter_documents(partition=personal_partition)
-        ] == []
-        assert [
-            item.document_id
-            async for item in sdk.iter_documents(partition=group_partition)
-        ] == [group_result.document_id]
-        assert (
-            await sdk.get_document_content(
-                group_result.document_id,
-                partition=group_partition,
-            )
-        ).content == b"async group document"
-    finally:
-        for partition in (personal_partition, group_partition):
-            with suppress(Exception):
-                await sdk.clear_partition_data(partition=partition)

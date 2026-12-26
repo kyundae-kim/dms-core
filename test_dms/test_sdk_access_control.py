@@ -10,10 +10,6 @@ from test_dms.sdk_test_support import (
     RecordingOperationStore,
     StreamMemoryObjectStore,
 )
-from test_dms.test_sdk_native_async_partitions import (
-    AsyncMetadataMemoryStore,
-    AsyncObjectMemoryStore,
-)
 
 PARTITION = dms.DocumentPartition.personal("access-person")
 
@@ -40,21 +36,6 @@ class RaisingPolicy:
         raise RuntimeError("host policy unavailable")
 
 
-class AsyncRolePolicy(RolePolicy):
-    async def allows(
-        self,
-        *,
-        operation: str,
-        context: dms.AccessContext | None,
-        metadata: object | None,
-    ) -> bool:
-        return super().allows(
-            operation=operation,
-            context=context,
-            metadata=metadata,
-        )
-
-
 def _request(document_id: str = "protected") -> dms.UploadDocumentRequest:
     return dms.UploadDocumentRequest(
         document_id=document_id,
@@ -77,7 +58,7 @@ def _seed() -> tuple[CursorMemoryStore, StreamMemoryObjectStore, str]:
 
 def test_access_contract_exports_host_context_policy_and_denied_error() -> None:
     assert hasattr(dms, "AccessContext")
-    assert hasattr(dms, "AsyncDocumentAccessPolicy")
+    assert dms.AccessPolicy is dms.DocumentAccessPolicy
     assert hasattr(dms, "DocumentAccessPolicy")
     assert issubclass(dms.AccessDeniedError, dms.DmsError)
 
@@ -138,30 +119,19 @@ def test_invalid_policy_result_is_denied_before_storage() -> None:
     assert not objects._items
 
 
-async def test_file_upload_authorizes_once_in_each_sdk(tmp_path) -> None:
+def test_file_upload_authorizes_once(tmp_path) -> None:
     path = tmp_path / "allowed.txt"
     path.write_bytes(b"payload")
     context = dms.AccessContext(roles=frozenset({"writer"}))
-    sync_policy = RolePolicy("writer")
-    sync_sdk = dms.DefaultDocumentManagementSDK(
+    policy = RolePolicy("writer")
+    sdk = dms.DefaultDocumentManagementSDK(
         metadata_store=CursorMemoryStore(),
         object_store=StreamMemoryObjectStore(),
-        access_policy=sync_policy,
-    )
-    async_policy = AsyncRolePolicy("writer")
-    async_sdk = dms.AsyncDocumentManagementSDK.from_async_components(
-        metadata_store=AsyncMetadataMemoryStore(),
-        object_store=AsyncObjectMemoryStore(),
-        access_policy=async_policy,
+        access_policy=policy,
     )
 
-    assert sync_sdk.upload_file(
-        path, partition=PARTITION, access_context=context
-    ).created
-    assert (
-        await async_sdk.upload_file(path, partition=PARTITION, access_context=context)
-    ).created
-    assert sync_policy.calls == async_policy.calls == [("upload", context, None)]
+    assert sdk.upload_file(path, partition=PARTITION, access_context=context).created
+    assert policy.calls == [("upload", context, None)]
 
 
 def test_policy_protects_public_internal_content_stream_copy_inspection_and_delete() -> (
@@ -466,70 +436,3 @@ def test_policy_can_distinguish_hard_delete_from_soft_delete() -> None:
         ).document_id
         == hard_document_id
     )
-
-
-def test_async_sync_backed_facade_forwards_access_context() -> None:
-    policy = RolePolicy("writer")
-    sdk = dms.AsyncDocumentManagementSDK(
-        dms.DefaultDocumentManagementSDK(
-            metadata_store=CursorMemoryStore(),
-            object_store=StreamMemoryObjectStore(),
-            access_policy=policy,
-        )
-    )
-
-    async def scenario() -> None:
-        with pytest.raises(dms.AccessDeniedError):
-            await sdk.upload_document(
-                _request("async-denied"),
-                partition=PARTITION,
-                access_context=dms.AccessContext(roles=frozenset({"reader"})),
-            )
-        uploaded = await sdk.upload_document(
-            _request("async-allowed"),
-            partition=PARTITION,
-            access_context=dms.AccessContext(roles=frozenset({"writer"})),
-        )
-        assert uploaded.document_id == "async-allowed"
-
-    import asyncio
-
-    asyncio.run(scenario())
-
-
-@pytest.mark.asyncio
-async def test_native_async_policy_supports_async_host_callback() -> None:
-    policy = AsyncRolePolicy("writer")
-    sdk = dms.AsyncDocumentManagementSDK.from_async_components(
-        metadata_store=AsyncMetadataMemoryStore(),
-        object_store=AsyncObjectMemoryStore(),
-        access_policy=policy,
-    )
-
-    with pytest.raises(dms.AccessDeniedError):
-        await sdk.upload_document(
-            _request("native-denied"),
-            partition=PARTITION,
-            access_context=dms.AccessContext(roles=frozenset({"reader"})),
-        )
-    uploaded = await sdk.upload_document(
-        _request("native-allowed"),
-        partition=PARTITION,
-        access_context=dms.AccessContext(roles=frozenset({"writer"})),
-    )
-
-    assert uploaded.document_id == "native-allowed"
-    assert policy.calls[0][0] == "upload"
-    with pytest.raises(dms.AccessDeniedError):
-        await sdk.get_document_content(
-            uploaded.document_id,
-            partition=PARTITION,
-            access_context=dms.AccessContext(roles=frozenset({"reader"})),
-        )
-    assert (
-        await sdk.get_document_content(
-            uploaded.document_id,
-            partition=PARTITION,
-            access_context=dms.AccessContext(roles=frozenset({"writer"})),
-        )
-    ).content == b"protected content"

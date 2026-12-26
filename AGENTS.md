@@ -2,7 +2,7 @@
 
 ## 프로젝트 구조
 
-- `dms/sdk/`에는 DocMesh의 동기·비동기 SDK와 팩터리가 있습니다. 공개 API는 `from dms import ...`로 가져오세요.
+- `dms/sdk/`에는 DocMesh의 동기 SDK와 팩터리가 있습니다. 공개 API는 `from dms import ...`로 가져오세요.
 - `dms/domain/`은 문서 모델과 저장소 인터페이스를 정의합니다. `dms/infrastructure/`는 SQLite, PostgreSQL, MinIO 어댑터를 제공하며, 데이터베이스 엔진과 MinIO 클라이언트는 호스트 애플리케이션이 전달합니다.
 - `test_dms/`에는 테스트와 공용 테스트 대역이 있습니다. 사용 예시는 `README.md`, 제품 요구사항은 `docs/prd.md`, 소프트웨어 요구사항은 `docs/srs.md`를 참고하세요.
 
@@ -32,7 +32,7 @@ VS Code의 Dev Containers 환경을 제공.
 
 ## 테스트
 
-pytest와 pytest-asyncio를 사용하세요. 테스트 파일은 `test_*.py`, 테스트 함수는 `test_*` 형식으로 이름을 붙이세요. 파티션 격리와 동기·비동기 동작의 일관성을 포함해 공개 SDK 계약을 검증하세요. 문서만 수정한 경우에는 링크와 예시를 확인하세요.
+pytest를 사용하세요. 테스트 파일은 `test_*.py`, 테스트 함수는 `test_*` 형식으로 이름을 붙이세요. 파티션 격리, 스트림 정리, 저장소의 부분 실패를 포함해 공개 SDK 계약을 검증하세요. 문서만 수정한 경우에는 링크와 예시를 확인하세요.
 
 - `uv run --no-project python -m pytest test_dms -m "not integration" -q`로 외부 서비스에 의존하지 않는 테스트를 실행하세요.
 - `uv run --no-project python -m pytest test_dms -m integration -v`로 실제 저장소에 연결하는 통합 테스트를 실행하세요.

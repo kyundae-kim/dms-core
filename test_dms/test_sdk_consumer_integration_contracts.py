@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import asyncio
 import json
 from dataclasses import replace
 from io import BytesIO
@@ -284,36 +283,6 @@ def test_partition_cannot_be_bypassed_by_content_delete_or_recovery() -> None:
         is True
     )
     assert sdk.delete_document(uploaded.document_id, partition=group_a).deleted is True
-
-
-def test_async_high_level_operations_preserve_sync_contracts(tmp_path) -> None:
-    path = tmp_path / "async.txt"
-    path.write_bytes(b"async payload")
-
-    async def scenario() -> None:
-        sdk = dms.AsyncDocumentManagementSDK(
-            dms.DefaultDocumentManagementSDK(
-                metadata_store=CursorMemoryStore(),
-                object_store=StreamMemoryObjectStore(),
-            )
-        )
-        uploaded = await sdk.upload_file(path, partition=DEFAULT_PARTITION)
-        listed = [
-            item
-            async for item in sdk.iter_documents(
-                page_size=1, partition=DEFAULT_PARTITION
-            )
-        ]
-        sink = BytesIO()
-        copied = await sdk.copy_document_to(
-            uploaded.document_id, sink, chunk_size=2, partition=DEFAULT_PARTITION
-        )
-        assert [item.document_id for item in listed] == [uploaded.document_id]
-        assert sink.getvalue() == b"async payload"
-        assert sink.closed is False
-        assert copied.checksum_verified is True
-
-    asyncio.run(scenario())
 
 
 def test_operation_observer_covers_document_operation_categories() -> None:

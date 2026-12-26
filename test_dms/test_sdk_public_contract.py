@@ -2,9 +2,11 @@ from __future__ import annotations
 
 import pytest
 
+import dms
 from dms import (
     DefaultDocumentManagementSDK,
     DocumentDeletedError,
+    DocumentManagementSDKFactory,
     PublicDocumentMetadata,
     UploadDocumentRequest,
 )
@@ -19,6 +21,20 @@ def _sdk():
     return DefaultDocumentManagementSDK(
         metadata_store=CursorMemoryStore(),
         object_store=StreamMemoryObjectStore(),
+    )
+
+
+def test_public_sdk_exposes_only_the_synchronous_api() -> None:
+    removed_exports = {
+        "AsyncDocumentManagementSDK",
+        "AsyncDocumentManagementSDKFactory",
+        "AsyncDocumentAccessPolicy",
+        "AsyncDocumentContentStream",
+    }
+    assert removed_exports.isdisjoint(vars(dms))
+    assert not hasattr(DocumentManagementSDKFactory, "create_async")
+    assert not hasattr(
+        DefaultDocumentManagementSDK, "get_document_content_async_stream"
     )
 
 

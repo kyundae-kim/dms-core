@@ -1,31 +1,21 @@
 from __future__ import annotations
 
-import asyncio
-import inspect
 import json
-import threading
 from datetime import UTC, datetime
 from io import BytesIO
 
 import pytest
 
 from dms import (
-    AsyncDocumentContentStream,
-    AsyncDocumentManagementSDK,
-    DefaultDocumentManagementSDK,
     DeleteDocumentResult,
     DocumentContentStream,
     DocumentPage,
     DocumentStatus,
     PublicDocumentMetadata,
-    UploadDocumentRequest,
     UploadDocumentResult,
 )
-from dms.domain.interfaces import PutObjectRequest
 from test_dms.sdk_test_support import (
     DEFAULT_PARTITION,
-    CursorMemoryStore,
-    StreamMemoryObjectStore,
 )
 
 
@@ -82,27 +72,6 @@ def test_sync_closing_iterator_preserves_read_error_when_close_also_fails() -> N
 
     with pytest.raises(RuntimeError, match="read failed"):
         list(stream.iter_chunks_closing())
-
-
-@pytest.mark.asyncio
-async def test_async_closing_iterator_closes_on_exhaustion_and_explicit_early_stop() -> (
-    None
-):
-    exhausted = AsyncDocumentContentStream(document_id="doc", _source=_content_stream())
-    assert (
-        b"".join([chunk async for chunk in exhausted.aiter_chunks_closing()])
-        == b"abcdef"
-    )
-    assert exhausted.closed is True
-
-    partial = AsyncDocumentContentStream(
-        document_id="doc", _source=_content_stream(), chunk_size=2
-    )
-    iterator = partial.aiter_chunks_closing()
-    assert await anext(iterator) == b"ab"
-    await iterator.aclose()
-    await iterator.aclose()
-    assert partial.closed is True
 
 
 def test_canonical_public_dtos_dump_with_external_metadata_alias() -> None:
@@ -162,137 +131,3 @@ def test_canonical_public_dtos_export_matching_json_schema(
         assert "metadata" in schema["properties"]
         assert schema["properties"]["metadata"] == {"type": "object"}
         assert "extra_metadata" not in schema["properties"]
-
-
-def test_async_facade_exposes_all_public_async_sdk_operations() -> None:
-    expected_coroutines = {
-        "ready",
-        "upload_document",
-        "upload_file",
-        "upload_document_stream",
-        "get_upload_operation",
-        "get_internal_document_metadata",
-        "get_document_metadata",
-        "list_documents",
-        "list_documents_page",
-        "inspect_document",
-        "list_recovery_candidates",
-        "reconcile_document",
-        "execute_reconciliation_plan",
-        "reconcile_documents",
-        "get_document_content",
-        "get_document_content_stream",
-        "get_document_content_async_stream",
-        "copy_document_to",
-        "delete_document",
-        "soft_delete_document",
-        "hard_delete_document",
-        "clear_all_data",
-        "clear_partition_data",
-        "initialize_for_data_load",
-        "initialize_partition_for_data_load",
-    }
-    expected_async_generators = {
-        "iter_documents",
-        "iter_recovery_candidates",
-        "iter_document_chunks",
-    }
-    expected_methods = expected_coroutines | expected_async_generators
-
-    assert expected_methods <= set(vars(AsyncDocumentManagementSDK))
-    assert all(
-        inspect.iscoroutinefunction(getattr(AsyncDocumentManagementSDK, method))
-        for method in expected_coroutines
-    )
-    assert all(
-        inspect.isasyncgenfunction(getattr(AsyncDocumentManagementSDK, method))
-        for method in expected_async_generators
-    )
-
-
-@pytest.mark.asyncio
-async def test_async_facade_runs_metadata_list_delete_without_global_lifecycle() -> (
-    None
-):
-    sync_sdk = DefaultDocumentManagementSDK(
-        metadata_store=CursorMemoryStore(), object_store=StreamMemoryObjectStore()
-    )
-    sdk = AsyncDocumentManagementSDK(sync_sdk)
-
-    uploaded = await sdk.upload_document(
-        UploadDocumentRequest(
-            content=b"payload",
-            filename="payload.txt",
-            content_type="text/plain",
-        ),
-        partition=DEFAULT_PARTITION,
-    )
-    metadata = await sdk.get_document_metadata(
-        uploaded.document_id, partition=DEFAULT_PARTITION
-    )
-    page = await sdk.list_documents(limit=10, partition=DEFAULT_PARTITION)
-    content = await sdk.get_document_content(
-        uploaded.document_id, partition=DEFAULT_PARTITION
-    )
-    inspection = await sdk.inspect_document(
-        uploaded.document_id, partition=DEFAULT_PARTITION
-    )
-    deleted = await sdk.soft_delete_document(
-        uploaded.document_id, partition=DEFAULT_PARTITION
-    )
-
-    assert metadata.document_id == uploaded.document_id
-    assert page.items == [metadata]
-    assert content.content == b"payload"
-    assert inspection.document_id == uploaded.document_id
-    assert deleted.status is DocumentStatus.DELETED
-
-
-def test_async_facade_factory_wraps_component_assembly() -> None:
-    sdk = AsyncDocumentManagementSDK(
-        DefaultDocumentManagementSDK(
-            metadata_store=CursorMemoryStore(), object_store=StreamMemoryObjectStore()
-        )
-    )
-
-    assert isinstance(sdk, AsyncDocumentManagementSDK)
-
-
-@pytest.mark.asyncio
-async def test_async_facade_cancellation_waits_for_mutation_final_state() -> None:
-    started = threading.Event()
-    release = threading.Event()
-
-    class BlockingObjectStore(StreamMemoryObjectStore):
-        def put_object(self, request: PutObjectRequest) -> str:
-            started.set()
-            assert release.wait(timeout=2)
-            return super().put_object(request)
-
-    sync_sdk = DefaultDocumentManagementSDK(
-        metadata_store=CursorMemoryStore(), object_store=BlockingObjectStore()
-    )
-    sdk = AsyncDocumentManagementSDK(sync_sdk)
-    upload = asyncio.create_task(
-        sdk.upload_document(
-            UploadDocumentRequest(
-                document_id="cancelled-call",
-                content=b"payload",
-                filename="payload.txt",
-                content_type="text/plain",
-            ),
-            partition=DEFAULT_PARTITION,
-        )
-    )
-
-    assert await asyncio.to_thread(started.wait, 1)
-    upload.cancel()
-    await asyncio.sleep(0)
-    assert upload.done() is False
-    release.set()
-
-    with pytest.raises(asyncio.CancelledError):
-        await upload
-    assert (
-        await sdk.get_document_metadata("cancelled-call", partition=DEFAULT_PARTITION)
-    ).document_id == "cancelled-call"
