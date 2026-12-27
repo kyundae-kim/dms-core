@@ -1,5 +1,17 @@
-from dms.domain.interfaces import AsyncBinaryReader
-from dms.domain.models import DocumentMetadata, DocumentPartition, PartitionKind
+from dms.domain.interfaces import (
+    AsyncBinaryReader,
+    AsyncRecoverableUploadOperationStore,
+    AsyncVersionMetadataStore,
+)
+from dms.domain.models import (
+    DocumentMetadata,
+    DocumentPartition,
+    DocumentVersionSnapshot,
+    PartitionKind,
+    UploadAttempt,
+    UploadOperation,
+    UploadOperationState,
+)
 from dms.sdk.async_sdk import AsyncDocumentManagementSDK
 from dms.sdk.contracts import (
     AccessContext,
@@ -48,6 +60,7 @@ from dms.sdk.types import (
     DocumentContentStream,
     DocumentInspection,
     DocumentPage,
+    DocumentVersion,
     PublicDocumentMetadata,
     ReconciliationPlan,
     ReconciliationPlanItem,
@@ -59,6 +72,7 @@ from dms.sdk.types import (
     UploadDocumentResult,
     UploadDocumentStreamRequest,
     UploadOperationResult,
+    UploadRecoveryResult,
     public_metadata,
 )
 
@@ -71,7 +85,9 @@ __all__ = [
     "AsyncDocumentContentStream",
     "AsyncDocumentManagementSDK",
     "AsyncDocumentManagementSDKFactory",
+    "AsyncRecoverableUploadOperationStore",
     "AsyncUploadDocumentStreamRequest",
+    "AsyncVersionMetadataStore",
     "BatchReconciliationResult",
     "ConfigurationError",
     "ConsistencyError",
@@ -96,6 +112,8 @@ __all__ = [
     "DocumentPage",
     "DocumentPartition",
     "DocumentReader",
+    "DocumentVersion",
+    "DocumentVersionSnapshot",
     "DocumentWriter",
     "DuplicateDocumentError",
     "IdempotencyConflictError",
@@ -113,11 +131,15 @@ __all__ = [
     "RecoveryAuditEvent",
     "RecoveryIssue",
     "StorageError",
+    "UploadAttempt",
     "UploadDocumentRequest",
     "UploadDocumentResult",
     "UploadDocumentStreamRequest",
+    "UploadOperation",
     "UploadOperationNotFoundError",
     "UploadOperationResult",
+    "UploadOperationState",
+    "UploadRecoveryResult",
     "ValidationError",
     "public_metadata",
 ]

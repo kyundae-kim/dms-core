@@ -7,6 +7,7 @@ from io import BytesIO
 import pytest
 
 import dms
+from dms.domain.interfaces import PutObjectRequest
 from test_dms.test_sdk_native_async_partitions import (
     AsyncBytesStream,
     AsyncMetadataMemoryStore,
@@ -96,8 +97,72 @@ async def test_async_stream_rolls_back_when_metadata_write_fails() -> None:
     assert not objects.items
 
 
+async def test_async_short_stream_cleans_an_object_written_before_adapter_failure():
+    class PartialObjectStore(AsyncObjectMemoryStore):
+        async def put_object_stream(self, request):
+            content = await request.stream.read(request.size)
+            await super().put_object(
+                PutObjectRequest(
+                    document_id=request.document_id,
+                    storage_key=request.storage_key,
+                    content=content,
+                    content_type=request.content_type,
+                    filename=request.filename,
+                )
+            )
+            assert not await request.stream.read(request.size - len(content))
+            raise OSError("writer stopped after saving a shortened object")
+
+    objects = PartialObjectStore()
+    sdk = dms.AsyncDocumentManagementSDK(
+        metadata_store=AsyncMetadataMemoryStore(), object_store=objects
+    )
+    with pytest.raises(dms.ValidationError):
+        await sdk.upload_document_stream(
+            dms.AsyncUploadDocumentStreamRequest(
+                stream=AsyncBytesStream(b"short"),
+                size=9,
+                filename="short.txt",
+                content_type="text/plain",
+            ),
+            partition=PARTITION,
+        )
+    assert not objects.items
+    assert not (await sdk.list_documents(partition=PARTITION)).items
+
+
+@pytest.mark.parametrize("stream", [False, True])
+async def test_confirmed_upload_commit_preserves_body_if_acknowledgment_is_lost(stream):
+    class UnconfirmedMetadataStore(AsyncMetadataMemoryStore):
+        async def save_metadata(self, metadata):
+            await super().save_metadata(metadata)
+            raise OSError("connection closed after commit")
+
+    sdk = dms.AsyncDocumentManagementSDK(
+        metadata_store=UnconfirmedMetadataStore(), object_store=AsyncObjectMemoryStore()
+    )
+    request = _request("commit-response")
+    if stream:
+        result = await sdk.upload_document_stream(
+            dms.AsyncUploadDocumentStreamRequest(
+                document_id=request.document_id,
+                stream=AsyncBytesStream(request.content),
+                size=len(request.content),
+                filename=request.filename,
+                content_type=request.content_type,
+            ),
+            partition=PARTITION,
+        )
+    else:
+        result = await sdk.upload_document(request, partition=PARTITION)
+
+    assert result.created
+    body = await sdk.get_document_content(result.document_id, partition=PARTITION)
+    assert body.content == request.content
+
+
 @pytest.mark.parametrize("hard_delete", [False, True])
-async def test_async_delete_finishes_after_body_removal_before_cancellation(
+async def test_async_delete_finishes_before_cancellation(
     hard_delete: bool,
 ) -> None:
     gate = MutationGate()
@@ -105,11 +170,18 @@ async def test_async_delete_finishes_after_body_removal_before_cancellation(
     class PausingObjectStore(AsyncObjectMemoryStore):
         async def delete_object(self, document_id: str, storage_key: str) -> None:
             await super().delete_object(document_id, storage_key)
-            await gate.pause()
+            if hard_delete:
+                await gate.pause()
+
+    class PausingMetadataStore(AsyncMetadataMemoryStore):
+        async def update_metadata(self, metadata):
+            if not hard_delete and metadata.status is dms.DocumentStatus.DELETED:
+                await gate.pause()
+            return await super().update_metadata(metadata)
 
     objects = PausingObjectStore()
     sdk = dms.AsyncDocumentManagementSDK(
-        metadata_store=AsyncMetadataMemoryStore(), object_store=objects
+        metadata_store=PausingMetadataStore(), object_store=objects
     )
     await sdk.upload_document(_request("delete"), partition=PARTITION)
     task = asyncio.create_task(
@@ -118,13 +190,14 @@ async def test_async_delete_finishes_after_body_removal_before_cancellation(
 
     await gate.cancel(task)
 
-    assert not objects.items
     if hard_delete:
+        assert not objects.items
         with pytest.raises(dms.DocumentNotFoundError):
             await sdk.get_internal_document_metadata("delete", partition=PARTITION)
     else:
         result = await sdk.get_internal_document_metadata("delete", partition=PARTITION)
         assert result.status is dms.DocumentStatus.DELETED
+        assert await objects.object_exists("delete", result.storage_key)
         with pytest.raises(dms.DocumentDeletedError):
             await sdk.get_document_content_stream("delete", partition=PARTITION)
 
@@ -190,9 +263,12 @@ async def test_async_recovery_plan_finishes_other_items_before_cancellation() ->
     gate = MutationGate()
 
     class PausingMetadataStore(AsyncMetadataMemoryStore):
-        async def mark_deleted(self, document_id, *, partition):
-            result = await super().mark_deleted(document_id, partition=partition)
-            if not gate.started.is_set():
+        async def update_metadata(self, metadata):
+            result = await super().update_metadata(metadata)
+            if (
+                metadata.status is dms.DocumentStatus.DELETED
+                and not gate.started.is_set()
+            ):
                 await gate.pause()
             return result
 

@@ -113,16 +113,41 @@ async def register_and_read(engine, minio_client, reader, size, sink):
 - 비동기 접근 정책은 `AsyncDocumentAccessPolicy`의 `allows()`로 구현하고 호출별 `AccessContext`를 전달합니다.
 - 목록과 복구 대상 전체는 `async for`로 `iter_documents()`와 `iter_recovery_candidates()`를 순회할 수 있습니다.
 - SDK가 연 본문은 소진·읽기 실패·읽기 취소 시 정리합니다. 조기 종료에는 `async with` 또는 `await stream.aclose()`를 사용합니다.
-- 정책 판정 뒤 시작한 등록·삭제·초기화·복구가 취소되면 저장 작업과 실패 정리를 마친 뒤 `CancelledError`를 전달합니다. 재호출 시 문서나 업로드 상태를 확인할 수 있습니다.
+- 접근 판정 뒤 시작한 변경 작업이 취소되면 저장 작업과 실패 정리를 마친 뒤 `CancelledError`를 전달합니다. 재호출 시 문서나 업로드 상태를 확인할 수 있습니다.
+
+### 검색, 휴지통과 버전
+
+- `search_documents(partition=..., filename=..., metadata=...)`는 파일명을 대소문자 구분 없이 부분 일치시키고, 지정한 모든 메타데이터 키의 JSON 값을 일치시킵니다. 다음 페이지에는 `next_cursor`와 같은 검색 조건을 전달합니다.
+- `get_document_extra_metadata()`로 호출자 메타데이터를 읽고, `update_document_extra_metadata(metadata=...)`로 키를 추가하거나 바꾸며, `delete_document_extra_metadata(keys=...)`로 선택한 키를 삭제합니다.
+- 논리 삭제는 본문과 버전을 유지한 채 휴지통으로 이동합니다. 비동기 `list_trash()`에서 조회하고 `restore_document()`로 복원할 수 있습니다. 완전 삭제는 모든 버전의 정보와 본문을 제거합니다.
+- `list_document_versions()`와 `get_document_version()`으로 버전 정보를 조회합니다. `get_document_version_content()`와 `get_document_version_content_stream()`으로 이전 본문을 읽습니다. 이전 버전을 복원하면 그 본문과 메타데이터를 사용하는 새 버전이 추가됩니다.
+- 기존 문서는 첫 버전으로 읽을 수 있습니다. 저장소 포트를 직접 구현하는 호스트는 이력에 `AsyncVersionMetadataStore`, 업로드 정리에 `AsyncRecoverableUploadOperationStore`를 사용합니다.
+
+```python
+async def update_report(sdk, document_id, partition, revised_content):
+    await sdk.update_document_extra_metadata(
+        document_id, partition=partition, metadata={"category": "report"}
+    )
+    version = await sdk.upload_document_version(
+        document_id, partition=partition, content=revised_content
+    )
+    await sdk.soft_delete_document(document_id, partition=partition)
+    await sdk.restore_document(document_id, partition=partition)
+    return await sdk.get_document_version(document_id, version.number, partition=partition)
+```
+
+### 중단된 업로드 복구
+
+영속 멱등성 키가 있는 바이트 등록은 `get_upload_operation()`으로 확인합니다. 동일한 파티션·범위·키로 `reconcile_upload_operation()`을 호출하면 대상 상태와 본문·메타데이터 상태를 미리 확인할 수 있습니다. `dry_run=False`로 실행하면 커밋된 작업을 확정하거나 중단된 작업을 다시 시도할 수 있게 정리합니다. `requires_abandoned`가 참이면 이전 작업자가 종료됐음을 확인하고 `abandoned=True`를 전달합니다. 재등록에는 같은 키와 요청을 사용합니다.
 
 ## 공개 문서 정보와 삭제 조회
 
 - 업로드, 일반 문서 정보 조회, 목록 및 커서 페이지는 파티션 정보는 포함하고 내부 저장 위치는 제외한 `PublicDocumentMetadata`를 반환합니다.
 - 저장 위치가 필요한 복구·관리 작업만 `get_internal_document_metadata()`를 명시적으로 사용해야 합니다.
-- 일반 단건·목록·커서 조회는 논리 삭제 및 삭제 진행 상태의 문서를 숨깁니다. 삭제 상태 확인은 `get_internal_document_metadata()`와 복구 API처럼 명시적인 관리 경로를 사용해야 합니다.
+- 일반 단건·목록·검색은 논리 삭제 및 삭제 진행 상태의 문서를 숨깁니다. 삭제 상태는 휴지통, `get_internal_document_metadata()`, 복구 API에서 확인합니다.
 - 삭제된 문서의 본문 및 본문 스트림 조회는 `DocumentDeletedError`를 발생시킵니다.
 - `PublicDocumentMetadata.to_dict()`는 v0.6 호환 필드명을 유지하고, 외부 응답용 `to_public_dict()`는 부가 정보를 `metadata` 필드로 노출합니다. 부가 정보의 외부 직렬화 가능성은 호출자가 책임집니다.
-- 공개 결과 모델은 `json_schema()`와 `model_json_schema()`를 제공하며 시스템 관리 필드의 구조를 설명합니다. 호출자 부가 정보의 내부 구조는 제한하지 않고, 공개 dump와 schema에는 `storage_key`가 존재하지 않습니다.
+- `PublicDocumentMetadata.json_schema()`와 `model_json_schema()`는 공개 문서 정보의 필드 구조를 설명합니다. `metadata`의 속성은 호출자가 정의합니다.
 - 모든 `DmsError` 하위 오류는 안정적인 `code`, 상위 `category`, `retryable` 값을 제공합니다. 문서 관련 오류는 가능한 경우 `document_id`도 제공합니다.
 - `DocumentContentStream`은 컨텍스트 관리자로 사용할 수 있습니다. `iter_chunks_closing()`은 정상 소진, 읽기 오류 및 반복자 명시 종료에서 SDK 소유 스트림을 정리합니다.
 
@@ -135,7 +160,7 @@ async def register_and_read(engine, minio_client, reader, size, sink):
 
 ## 전체 데이터 삭제와 신규 적재 초기화
 
-- `clear_all_data()`는 DMS가 관리하는 문서 본문(`documents/` prefix), 문서 정보 및 업로드 작업 기록을 완전 삭제하고 `DataResetResult`로 저장소별 삭제 건수를 반환합니다. 문서 정보가 없는 orphan 본문도 함께 정리합니다.
+- `clear_all_data()`는 DMS가 관리하는 문서 본문(`documents/` prefix), 모든 버전의 정보 및 업로드 작업 기록을 완전 삭제하고 `DataResetResult`로 저장소별 삭제 건수를 반환합니다. 문서 정보가 없는 고아 본문도 함께 정리합니다.
 - `initialize_for_data_load()`는 같은 범위를 비운 뒤 새 데이터 적재를 시작할 수 있는 빈 상태를 반환합니다. 이미 빈 상태에서 호출해도 성공하는 멱등 작업입니다.
 - `clear_partition_data(partition=...)`와 `initialize_partition_for_data_load(partition=...)`는 지정된 파티션의 문서 정보, 본문 및 업로드 작업 기록만 정리합니다.
 - 전체 범위와 파티션 범위는 별도 관리 작업입니다. 일반 문서 작업에서 `partition=None`을 전체 범위로 해석하지 않습니다. 접근 정책이 제공되면 해당 관리 작업에도 정책이 적용되며, 정책이 없으면 호출자가 실행 권한을 보장해야 합니다.

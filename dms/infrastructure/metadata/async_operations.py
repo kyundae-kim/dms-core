@@ -1,20 +1,28 @@
 from __future__ import annotations
 
 import asyncio
+from dataclasses import replace
 from datetime import UTC, datetime
 from typing import Any
 
 from sqlalchemy import select, update
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 from dms.domain.models import (
+    UploadAttempt,
     UploadOperation,
     UploadOperationClaim,
     UploadOperationState,
 )
-from dms.infrastructure.metadata.operations import UploadOperationRecord, _Base
-from dms.sdk.errors import IdempotencyConflictError
+from dms.infrastructure.metadata.operations import (
+    UploadAttemptRecord,
+    UploadOperationRecord,
+    _Base,
+    _clear_statements,
+)
+from dms.infrastructure.metadata.sqlalchemy import _as_utc
+from dms.sdk.errors import IdempotencyConflictError, IdempotencyInProgressError
 
 
 class AsyncSqlAlchemyUploadOperationStore:
@@ -128,17 +136,69 @@ class AsyncSqlAlchemyUploadOperationStore:
     async def mark_failed(self, *, scope: str, idempotency_key: str) -> None:
         await self._mark(scope, idempotency_key, UploadOperationState.FAILED)
 
-    async def clear_all(self, *, scope_prefix: str | None = None) -> int:
+    async def get_attempt(self, operation: UploadOperation) -> UploadAttempt | None:
+        async with self._sessions() as session:
+            record = await session.get(
+                UploadAttemptRecord, (operation.scope, operation.idempotency_key)
+            )
+        return self._attempt(record) if record is not None else None
+
+    async def save_attempt(
+        self, operation: UploadOperation, attempt: UploadAttempt
+    ) -> UploadAttempt:
         async with self._sessions.begin() as session:
-            statement = select(UploadOperationRecord)
-            if scope_prefix is not None:
-                statement = statement.where(
-                    UploadOperationRecord.scope.like(f"{scope_prefix}%")
+            await self._write_if_current(
+                session, operation, updated_at=operation.updated_at
+            )
+            record = await session.get(
+                UploadAttemptRecord, (operation.scope, operation.idempotency_key)
+            )
+            if record is not None:
+                return self._attempt(record)
+            session.add(
+                UploadAttemptRecord(
+                    scope=operation.scope,
+                    idempotency_key=operation.idempotency_key,
+                    storage_key=attempt.storage_key,
+                    request_details=attempt.request_details,
                 )
-            records = (await session.scalars(statement)).all()
-            for record in records:
-                await session.delete(record)
-        return len(records)
+            )
+        return attempt
+
+    async def transition(
+        self, operation: UploadOperation, *, state: UploadOperationState
+    ) -> UploadOperation:
+        now = datetime.now(UTC)
+        async with self._sessions.begin() as session:
+            await self._write_if_current(
+                session, operation, updated_at=now, state=state.value
+            )
+        return replace(operation, state=state, updated_at=now)
+
+    @staticmethod
+    async def _write_if_current(
+        session: AsyncSession, operation: UploadOperation, **values: Any
+    ) -> None:
+        changed = await session.execute(
+            update(UploadOperationRecord)
+            .where(
+                UploadOperationRecord.scope == operation.scope,
+                UploadOperationRecord.idempotency_key == operation.idempotency_key,
+                UploadOperationRecord.document_id == operation.document_id,
+                UploadOperationRecord.created_at == operation.created_at,
+                UploadOperationRecord.state == operation.state.value,
+                UploadOperationRecord.updated_at == operation.updated_at,
+            )
+            .values(**values)
+        )
+        if not changed.rowcount:
+            raise IdempotencyInProgressError("Upload operation changed during recovery")
+
+    async def clear_all(self, *, scope_prefix: str | None = None) -> int:
+        attempts, operations = _clear_statements(scope_prefix)
+        async with self._sessions.begin() as session:
+            await session.execute(attempts)
+            return (await session.execute(operations)).rowcount
 
     async def _mark(self, scope: str, key: str, state: UploadOperationState) -> None:
         async with self._sessions.begin() as session:
@@ -160,6 +220,12 @@ class AsyncSqlAlchemyUploadOperationStore:
             fingerprint=record.fingerprint,
             document_id=record.document_id,
             state=UploadOperationState(record.state),
-            created_at=record.created_at,
-            updated_at=record.updated_at,
+            created_at=_as_utc(record.created_at),
+            updated_at=_as_utc(record.updated_at),
+        )
+
+    @staticmethod
+    def _attempt(record: UploadAttemptRecord) -> UploadAttempt:
+        return UploadAttempt(
+            storage_key=record.storage_key, request_details=record.request_details
         )

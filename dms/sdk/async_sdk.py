@@ -5,7 +5,8 @@ import hashlib
 import inspect
 import logging
 import mimetypes
-from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
+from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, BinaryIO, TypeVar
@@ -16,7 +17,12 @@ from dms.domain.interfaces import (
     AsyncObjectStore,
     AsyncUploadOperationStore,
 )
-from dms.domain.models import DocumentMetadata, DocumentPartition, DocumentStatus
+from dms.domain.models import (
+    DocumentMetadata,
+    DocumentPartition,
+    DocumentStatus,
+    DocumentVersionSnapshot,
+)
 from dms.sdk.contracts import (
     AccessContext,
     AccessPolicy,
@@ -30,7 +36,7 @@ from dms.sdk.contracts import (
     build_log_extra,
     partition_operation_scope_prefix,
 )
-from dms.sdk.documents import AsyncDocumentService
+from dms.sdk.documents import AsyncDocumentService, _validate_extra_metadata
 from dms.sdk.errors import (
     ConsistencyError,
     DataResetError,
@@ -49,6 +55,7 @@ from dms.sdk.types import (
     DocumentContent,
     DocumentInspection,
     DocumentPage,
+    DocumentVersion,
     PublicDocumentMetadata,
     ReconciliationPlan,
     ReconciliationResult,
@@ -58,6 +65,8 @@ from dms.sdk.types import (
     UploadDocumentResult,
     UploadDocumentStreamRequest,
     UploadOperationResult,
+    UploadRecoveryResult,
+    public_metadata,
 )
 from dms.sdk.upload import AsyncUploadService
 
@@ -107,6 +116,7 @@ class AsyncDocumentManagementSDK(_LoggingMixin):
             list_candidates=self._list_recovery_candidates,
             get_metadata=self._get_internal_document_metadata_unchecked,
             set_failed=self._set_document_status,
+            hard_delete=self._documents.delete,
             emit_audit=self._emit_recovery_audit,
         )
 
@@ -268,6 +278,29 @@ class AsyncDocumentManagementSDK(_LoggingMixin):
             partition=partition,
         )
 
+    async def reconcile_upload_operation(
+        self,
+        *,
+        scope: str,
+        idempotency_key: str,
+        partition: DocumentPartition,
+        dry_run: bool = True,
+        abandoned: bool = False,
+        access_context: AccessContext | None = None,
+    ) -> UploadRecoveryResult:
+        _validate_partition(partition)
+        await self._require_access("upload.operation.reconcile", access_context, None)
+        recovery = self._uploads.reconcile_upload_operation(
+            scope=scope,
+            idempotency_key=idempotency_key,
+            partition=partition,
+            dry_run=dry_run,
+            abandoned=abandoned,
+        )
+        if dry_run:
+            return await recovery
+        return await complete_on_cancel(recovery)
+
     async def get_internal_document_metadata(
         self,
         document_id: str,
@@ -308,6 +341,282 @@ class AsyncDocumentManagementSDK(_LoggingMixin):
             "metadata.get",
             get_metadata,
             document_id=document_id,
+        )
+
+    async def get_document_extra_metadata(
+        self,
+        document_id: str,
+        *,
+        partition: DocumentPartition,
+        access_context: AccessContext | None = None,
+    ) -> dict[str, Any]:
+        metadata = await self.get_document_metadata(
+            document_id, partition=partition, access_context=access_context
+        )
+        return metadata.extra_metadata
+
+    async def update_document_extra_metadata(
+        self,
+        document_id: str,
+        *,
+        partition: DocumentPartition,
+        metadata: Mapping[str, Any],
+        access_context: AccessContext | None = None,
+    ) -> PublicDocumentMetadata:
+        current = await self._get_visible_document(document_id, partition=partition)
+        await self._require_access("metadata.update", access_context, current)
+        updates = _validate_extra_metadata(metadata)
+        return await complete_on_cancel(
+            self._documents.change_extra_metadata(current, updates=updates)
+        )
+
+    async def delete_document_extra_metadata(
+        self,
+        document_id: str,
+        *,
+        partition: DocumentPartition,
+        keys: Sequence[str],
+        access_context: AccessContext | None = None,
+    ) -> PublicDocumentMetadata:
+        current = await self._get_visible_document(document_id, partition=partition)
+        await self._require_access("metadata.delete_fields", access_context, current)
+        if (
+            not isinstance(keys, Sequence)
+            or isinstance(keys, str)
+            or any(not isinstance(key, str) for key in keys)
+        ):
+            raise ValidationError("keys must be a sequence of strings")
+        return await complete_on_cancel(
+            self._documents.change_extra_metadata(current, remove=tuple(keys))
+        )
+
+    async def _get_visible_document(
+        self, document_id: str, *, partition: DocumentPartition
+    ) -> DocumentMetadata:
+        current = await self._get_internal_document_metadata_unchecked(
+            document_id, partition=partition
+        )
+        if current.status in (DocumentStatus.DELETED, DocumentStatus.DELETING):
+            raise DocumentNotFoundError(
+                f"Document not found: {document_id}", document_id=document_id
+            )
+        return current
+
+    async def search_documents(
+        self,
+        *,
+        partition: DocumentPartition,
+        filename: str | None = None,
+        metadata: Mapping[str, Any] | None = None,
+        cursor: str | None = None,
+        limit: int = 100,
+        status: DocumentStatus | None = None,
+        access_context: AccessContext | None = None,
+    ) -> DocumentPage:
+        await self._require_access("documents.search", access_context, None)
+        return await self._documents.search_page(
+            partition=partition,
+            filename=filename,
+            metadata=metadata,
+            cursor=cursor,
+            limit=limit,
+            status=status,
+        )
+
+    async def list_trash(
+        self,
+        *,
+        partition: DocumentPartition,
+        cursor: str | None = None,
+        limit: int = 100,
+        access_context: AccessContext | None = None,
+    ) -> DocumentPage:
+        await self._require_access("documents.trash", access_context, None)
+        return await self._documents.list_trash(
+            partition=partition, cursor=cursor, limit=limit
+        )
+
+    async def restore_document(
+        self,
+        document_id: str,
+        *,
+        partition: DocumentPartition,
+        access_context: AccessContext | None = None,
+    ) -> PublicDocumentMetadata:
+        current = await self._get_internal_document_metadata_unchecked(
+            document_id, partition=partition
+        )
+        await self._require_access("document.restore", access_context, current)
+        return await complete_on_cancel(self._documents.restore_document(current))
+
+    async def list_document_versions(
+        self,
+        document_id: str,
+        *,
+        partition: DocumentPartition,
+        access_context: AccessContext | None = None,
+    ) -> list[DocumentVersion]:
+        _validate_partition(partition)
+        snapshots = await self._documents.get_version_snapshots(
+            document_id, partition=partition
+        )
+        current = snapshots[0].metadata
+        if current.status in (DocumentStatus.DELETED, DocumentStatus.DELETING):
+            raise DocumentNotFoundError(
+                f"Document not found: {document_id}", document_id=document_id
+            )
+        await self._require_access("versions.list", access_context, current)
+        return [
+            DocumentVersion(
+                number=snapshot.number, metadata=public_metadata(snapshot.metadata)
+            )
+            for snapshot in snapshots
+        ]
+
+    async def get_document_version(
+        self,
+        document_id: str,
+        version: int,
+        *,
+        partition: DocumentPartition,
+        access_context: AccessContext | None = None,
+    ) -> DocumentVersion:
+        await self._get_visible_document(document_id, partition=partition)
+        snapshot = await self._get_authorized_version(
+            document_id,
+            version,
+            "version.get",
+            partition=partition,
+            access_context=access_context,
+        )
+        return DocumentVersion(
+            number=snapshot.number, metadata=public_metadata(snapshot.metadata)
+        )
+
+    async def get_document_version_content(
+        self,
+        document_id: str,
+        version: int,
+        *,
+        partition: DocumentPartition,
+        access_context: AccessContext | None = None,
+    ) -> DocumentContent:
+        snapshot = await self._get_authorized_version(
+            document_id,
+            version,
+            "version.content",
+            partition=partition,
+            access_context=access_context,
+        )
+        return await self._documents.read_content(snapshot.metadata)
+
+    async def get_document_version_content_stream(
+        self,
+        document_id: str,
+        version: int,
+        *,
+        partition: DocumentPartition,
+        chunk_size: int = 65536,
+        access_context: AccessContext | None = None,
+    ) -> AsyncDocumentContentStream:
+        snapshot = await self._get_authorized_version(
+            document_id,
+            version,
+            "version.stream",
+            partition=partition,
+            access_context=access_context,
+        )
+        return await complete_on_cancel(
+            self._documents.open_content_stream(
+                snapshot.metadata, chunk_size=chunk_size
+            ),
+            discard=AsyncDocumentContentStream.aclose,
+        )
+
+    async def _get_authorized_version(
+        self,
+        document_id: str,
+        version: int,
+        operation: str,
+        *,
+        partition: DocumentPartition,
+        access_context: AccessContext | None,
+    ) -> DocumentVersionSnapshot:
+        _validate_partition(partition)
+        snapshot = await self._documents.get_document_version(
+            document_id, version, partition=partition
+        )
+        await self._require_access(operation, access_context, snapshot.metadata)
+        return snapshot
+
+    async def upload_document_version(
+        self,
+        document_id: str,
+        *,
+        partition: DocumentPartition,
+        content: bytes,
+        filename: str | None = None,
+        content_type: str | None = None,
+        metadata: Mapping[str, Any] | None = None,
+        access_context: AccessContext | None = None,
+    ) -> DocumentVersion:
+        current = await self._get_visible_document(document_id, partition=partition)
+        await self._require_access("version.upload", access_context, current)
+        if current.status is not DocumentStatus.AVAILABLE:
+            raise ValidationError("uploading a version requires an available document")
+        store = self._documents.version_store()
+        request = UploadDocumentRequest(
+            content=content,
+            filename=current.original_filename if filename is None else filename,
+            content_type=current.content_type if content_type is None else content_type,
+            metadata=None if metadata is None else _validate_extra_metadata(metadata),
+        )
+        snapshot = await complete_on_cancel(
+            self._uploads.upload_version(request, current=current, store=store)
+        )
+        return DocumentVersion(
+            number=snapshot.number, metadata=public_metadata(snapshot.metadata)
+        )
+
+    async def restore_document_version(
+        self,
+        document_id: str,
+        version: int,
+        *,
+        partition: DocumentPartition,
+        access_context: AccessContext | None = None,
+    ) -> DocumentVersion:
+        current = await self._get_visible_document(document_id, partition=partition)
+        await self._require_access("version.restore", access_context, current)
+        if await self._documents.has_pending_purge(current):
+            raise ValidationError(
+                "version restore cannot interrupt a pending hard deletion"
+            )
+        store = self._documents.version_store()
+        source = await self._documents.get_document_version(
+            document_id, version, partition=partition
+        )
+
+        async def restore() -> DocumentVersionSnapshot:
+            await self._documents.require_object(
+                document_id, source.metadata.storage_key
+            )
+            replacement = replace(
+                source.metadata,
+                updated_at=datetime.now(UTC),
+                status=DocumentStatus.AVAILABLE,
+                deleted_at=None,
+            )
+            try:
+                return await store.append_version(current, replacement)
+            except Exception as exc:
+                raise ConsistencyError(
+                    f"Failed to restore a version for {document_id}"
+                ) from exc
+
+        snapshot = await complete_on_cancel(restore())
+        return DocumentVersion(
+            number=snapshot.number, metadata=public_metadata(snapshot.metadata)
         )
 
     async def list_documents_page(
@@ -788,9 +1097,8 @@ class AsyncDocumentManagementSDK(_LoggingMixin):
             )
             return await complete_on_cancel(
                 self._documents.delete(
-                    document_id,
+                    metadata,
                     hard_delete=hard_delete,
-                    partition=partition,
                 )
             )
 
@@ -1008,10 +1316,13 @@ class AsyncDocumentManagementSDK(_LoggingMixin):
         limit: int,
     ) -> None:
         if not isinstance(status, DocumentStatus) or status not in (
+            DocumentStatus.AVAILABLE,
             DocumentStatus.FAILED,
             DocumentStatus.DELETING,
         ):
-            raise ValidationError("recovery status must be FAILED or DELETING")
+            raise ValidationError(
+                "recovery status must be AVAILABLE, FAILED, or DELETING"
+            )
         if offset < 0:
             raise ValidationError("offset must not be negative")
         if limit <= 0 or limit > 1000:

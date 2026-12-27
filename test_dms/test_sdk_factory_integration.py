@@ -724,14 +724,14 @@ async def test_async_delete_cancellation_finishes_on_postgres_and_minio(
     )
     entered = asyncio.Event()
     release = asyncio.Event()
-    commit = sdk._metadata_store.mark_deleted
+    commit = sdk._metadata_store.compare_and_update
 
-    async def pause_mark_deleted(document_id, *, partition):
+    async def pause_mark_deleted(expected, replacement):
         entered.set()
         await release.wait()
-        return await commit(document_id, partition=partition)
+        return await commit(expected, replacement)
 
-    monkeypatch.setattr(sdk._metadata_store, "mark_deleted", pause_mark_deleted)
+    monkeypatch.setattr(sdk._metadata_store, "compare_and_update", pause_mark_deleted)
     task = asyncio.create_task(
         sdk.soft_delete_document(uploaded.document_id, partition=DEFAULT_PARTITION)
     )
@@ -749,8 +749,11 @@ async def test_async_delete_cancellation_finishes_on_postgres_and_minio(
         uploaded.document_id, partition=DEFAULT_PARTITION
     )
     assert inspection.status is dms.DocumentStatus.DELETED
-    assert inspection.object_exists is False
+    assert inspection.object_exists is True
     assert inspection.consistent
+    assert (
+        await sdk.restore_document(uploaded.document_id, partition=DEFAULT_PARTITION)
+    ).status is dms.DocumentStatus.AVAILABLE
 
 
 async def test_async_factory_persists_and_isolates_upload_claims(
@@ -888,3 +891,134 @@ async def test_async_factory_isolates_personal_and_group_partitions_across_postg
         for partition in (personal_partition, group_partition):
             with suppress(Exception):
                 await sdk.clear_partition_data(partition=partition)
+
+
+async def test_async_persistent_document_lifecycle_on_postgres_and_minio(
+    async_integration_factory: tuple[
+        AsyncDocumentManagementSDKFactory, Minio, AsyncEngine, str
+    ],
+) -> None:
+    factory, client, _, bucket = async_integration_factory
+    sdk = await factory.create()
+    personal = dms.DocumentPartition.personal("version-team")
+    group = dms.DocumentPartition.group("version-team")
+    await sdk.upload_document(
+        replace(
+            _upload_request("versioned", b"original binary\x00"),
+            metadata={"state": "draft"},
+            idempotency_scope="reports",
+            idempotency_key="v1",
+        ),
+        partition=personal,
+    )
+    await sdk.upload_document(
+        _upload_request("group-record", b"group"), partition=group
+    )
+    await sdk.update_document_extra_metadata(
+        "versioned", metadata={"author": "Kim"}, partition=personal
+    )
+    two = await sdk.upload_document_version(
+        "versioned",
+        content=b"revised binary\x00",
+        filename="Quarterly Report.txt",
+        metadata={"state": "review"},
+        partition=personal,
+    )
+    assert two.number == 2
+    matches = await sdk.search_documents(
+        filename="REPORT", metadata={"state": "review"}, partition=personal
+    )
+    assert [item.document_id for item in matches] == ["versioned"]
+    assert not (await sdk.search_documents(filename="REPORT", partition=group)).items
+    preserved = await sdk.get_document_version("versioned", 1, partition=personal)
+    assert preserved.metadata.extra_metadata == {"state": "draft", "author": "Kim"}
+
+    await sdk.soft_delete_document("versioned", partition=personal)
+    assert not (await sdk.list_documents(partition=personal)).items
+    assert (await sdk.list_trash(partition=personal)).items[
+        0
+    ].document_id == "versioned"
+    assert (await sdk.inspect_document("versioned", partition=personal)).consistent
+    recreated = await factory.create()
+    await recreated.restore_document("versioned", partition=personal)
+    three = await recreated.restore_document_version("versioned", 1, partition=personal)
+    assert three.number == 3
+    async with await recreated.get_document_version_content_stream(
+        "versioned", 2, partition=personal, chunk_size=3
+    ) as stream:
+        assert b"".join([chunk async for chunk in stream]) == b"revised binary\x00"
+    assert (
+        await recreated.get_document_content("versioned", partition=personal)
+    ).content == b"original binary\x00"
+    reset = await recreated.clear_partition_data(partition=personal)
+    assert (
+        reset.metadata_deleted,
+        reset.objects_deleted,
+        reset.upload_operations_deleted,
+    ) == (3, 2, 1)
+    assert (
+        await recreated.get_document_content("group-record", partition=group)
+    ).content == b"group"
+    stored_objects = await asyncio.to_thread(
+        lambda: list(client.list_objects(bucket, recursive=True))
+    )
+    assert len(stored_objects) == 1
+    assert stored_objects[0].object_name.startswith(partition_storage_prefix(group))
+
+
+async def test_async_recovers_upload_and_reuses_committed_body_key_on_real_stores(
+    async_integration_factory: tuple[
+        AsyncDocumentManagementSDKFactory, Minio, AsyncEngine, str
+    ],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    factory, client, _, bucket = async_integration_factory
+    sdk = await factory.create()
+    request = replace(
+        _upload_request("recover-commit", b"body to recover"),
+        idempotency_scope="live",
+        idempotency_key="recover",
+        metadata={"test": "recovery"},
+    )
+    options = {
+        "partition": DEFAULT_PARTITION,
+        "scope": "live",
+        "idempotency_key": "recover",
+    }
+
+    async def fail_acknowledgment(operation, *, state):
+        raise OSError("confirmation interrupted after both stores committed")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(sdk._operation_store, "transition", fail_acknowledgment)
+        with pytest.raises(dms.MetadataStoreError):
+            await sdk.upload_document(request, partition=DEFAULT_PARTITION)
+    recreated = await factory.create()
+    preview = await recreated.reconcile_upload_operation(**options)
+    assert preview.operation.state.value == "pending"
+    assert preview.target_state.value == "succeeded"
+    assert preview.object_exists and preview.metadata_exists
+    assert (
+        await recreated.reconcile_upload_operation(**options, dry_run=False)
+    ).applied
+    metadata = await recreated.get_internal_document_metadata(
+        "recover-commit", partition=DEFAULT_PARTITION
+    )
+    await asyncio.to_thread(client.remove_object, bucket, metadata.storage_key)
+    repaired_operation = await recreated.reconcile_upload_operation(
+        **options, dry_run=False
+    )
+    assert repaired_operation.operation.state.value == "failed"
+    replay = await recreated.upload_document(request, partition=DEFAULT_PARTITION)
+    assert not replay.created and replay.document_id == "recover-commit"
+    assert (
+        await recreated.get_document_content(
+            "recover-commit", partition=DEFAULT_PARTITION
+        )
+    ).content == request.content
+    assert (
+        await recreated.get_internal_document_metadata(
+            "recover-commit", partition=DEFAULT_PARTITION
+        )
+    ).storage_key == metadata.storage_key
+    assert (await recreated.get_upload_operation(**options)).state.value == "succeeded"

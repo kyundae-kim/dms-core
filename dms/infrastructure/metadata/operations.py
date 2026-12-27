@@ -3,7 +3,15 @@ from __future__ import annotations
 from datetime import UTC, datetime
 from typing import Any
 
-from sqlalchemy import DateTime, String, UniqueConstraint, select, update
+from sqlalchemy import (
+    DateTime,
+    ForeignKeyConstraint,
+    String,
+    UniqueConstraint,
+    delete,
+    select,
+    update,
+)
 from sqlalchemy.engine import Engine
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, sessionmaker
@@ -39,6 +47,35 @@ class UploadOperationRecord(_Base):
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False
     )
+
+
+class UploadAttemptRecord(_Base):
+    __tablename__ = "upload_attempts"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ("scope", "idempotency_key"),
+            ("upload_operations.scope", "upload_operations.idempotency_key"),
+            ondelete="CASCADE",
+        ),
+    )
+
+    scope: Mapped[str] = mapped_column(String(255), primary_key=True)
+    idempotency_key: Mapped[str] = mapped_column(String(255), primary_key=True)
+    storage_key: Mapped[str] = mapped_column(String(2048))
+    request_details: Mapped[str] = mapped_column(String(64))
+
+
+def _clear_statements(scope_prefix: str | None) -> tuple[Any, Any]:
+    attempts = delete(UploadAttemptRecord)
+    operations = delete(UploadOperationRecord)
+    if scope_prefix is not None:
+        attempts = attempts.where(
+            UploadAttemptRecord.scope.startswith(scope_prefix, autoescape=True)
+        )
+        operations = operations.where(
+            UploadOperationRecord.scope.startswith(scope_prefix, autoescape=True)
+        )
+    return attempts, operations
 
 
 class SqlAlchemyUploadOperationStore:
@@ -133,16 +170,10 @@ class SqlAlchemyUploadOperationStore:
         self._mark(scope, idempotency_key, UploadOperationState.FAILED)
 
     def clear_all(self, *, scope_prefix: str | None = None) -> int:
+        attempts, operations = _clear_statements(scope_prefix)
         with self._sessions.begin() as session:
-            statement = select(UploadOperationRecord)
-            if scope_prefix is not None:
-                statement = statement.where(
-                    UploadOperationRecord.scope.like(f"{scope_prefix}%")
-                )
-            records = session.scalars(statement).all()
-            for record in records:
-                session.delete(record)
-        return len(records)
+            session.execute(attempts)
+            return session.execute(operations).rowcount
 
     def _mark(self, scope: str, key: str, state: UploadOperationState) -> None:
         with self._sessions.begin() as session:

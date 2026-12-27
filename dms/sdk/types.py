@@ -149,6 +149,15 @@ def public_metadata(
     )
 
 
+@dataclass(frozen=True, slots=True, kw_only=True)
+class DocumentVersion:
+    number: int
+    metadata: PublicDocumentMetadata
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"number": self.number, "metadata": self.metadata.to_public_dict()}
+
+
 @dataclass(slots=True, kw_only=True)
 class UploadOperationResult:
     scope: str
@@ -167,6 +176,16 @@ class UploadOperationResult:
             "created_at": _serialize_datetime(self.created_at),
             "updated_at": _serialize_datetime(self.updated_at),
         }
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class UploadRecoveryResult:
+    operation: UploadOperationResult
+    target_state: UploadOperationState
+    metadata_exists: bool
+    object_exists: bool | None
+    applied: bool
+    requires_abandoned: bool
 
 
 @dataclass(slots=True, kw_only=True)
@@ -434,9 +453,10 @@ class DocumentInspection:
     consistent: bool
     issue: RecoveryIssue
     storage_key: str | None = None
+    missing_versions: tuple[int, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        result = {
             "document_id": self.document_id,
             "metadata_exists": self.metadata_exists,
             "object_exists": self.object_exists,
@@ -445,6 +465,9 @@ class DocumentInspection:
             "issue": self.issue.value,
             "storage_key": self.storage_key,
         }
+        if self.missing_versions:
+            result["missing_versions"] = list(self.missing_versions)
+        return result
 
 
 @dataclass(slots=True, kw_only=True)
@@ -514,8 +537,7 @@ class BatchReconciliationResult:
                     document_id=item.document_id,
                     action=item.action,
                     storage_key=item.inspection.storage_key
-                    if item.action is RecoveryAction.PURGE_ORPHAN_OBJECT
-                    and item.inspection is not None
+                    if item.inspection is not None
                     else None,
                 )
                 for item in self.items

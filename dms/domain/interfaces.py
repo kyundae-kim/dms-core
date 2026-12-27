@@ -3,14 +3,17 @@ from __future__ import annotations
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Any, BinaryIO, Protocol
+from typing import Any, BinaryIO, Protocol, runtime_checkable
 
 from dms.domain.models import (
     DocumentMetadata,
     DocumentPartition,
     DocumentStatus,
+    DocumentVersionSnapshot,
+    UploadAttempt,
     UploadOperation,
     UploadOperationClaim,
+    UploadOperationState,
 )
 
 
@@ -236,6 +239,31 @@ class AsyncMetadataStore(Protocol):
     async def exists(self, document_id: str) -> bool: ...
 
 
+@runtime_checkable
+class AsyncVersionMetadataStore(AsyncMetadataStore, Protocol):
+    """Atomic document and history operations for an asynchronous metadata store."""
+
+    async def compare_and_update(
+        self, expected: DocumentMetadata, replacement: DocumentMetadata
+    ) -> DocumentMetadata: ...
+
+    async def append_version(
+        self, expected: DocumentMetadata, replacement: DocumentMetadata
+    ) -> DocumentVersionSnapshot: ...
+
+    async def list_versions(
+        self, document_id: str, *, partition: DocumentPartition
+    ) -> list[DocumentVersionSnapshot]: ...
+
+    async def begin_purge(self, expected: DocumentMetadata) -> DocumentMetadata: ...
+
+    async def finish_purge(self, expected: DocumentMetadata) -> None: ...
+
+    async def has_pending_purge(
+        self, document_id: str, *, partition: DocumentPartition
+    ) -> bool: ...
+
+
 class AsyncObjectStore(Protocol):
     async def put_object(self, request: PutObjectRequest) -> str: ...
 
@@ -268,3 +296,16 @@ class AsyncUploadOperationStore(Protocol):
     async def mark_failed(self, *, scope: str, idempotency_key: str) -> None: ...
 
     async def clear_all(self, *, scope_prefix: str | None = None) -> int: ...
+
+
+@runtime_checkable
+class AsyncRecoverableUploadOperationStore(AsyncUploadOperationStore, Protocol):
+    async def get_attempt(self, operation: UploadOperation) -> UploadAttempt | None: ...
+
+    async def save_attempt(
+        self, operation: UploadOperation, attempt: UploadAttempt
+    ) -> UploadAttempt: ...
+
+    async def transition(
+        self, operation: UploadOperation, *, state: UploadOperationState
+    ) -> UploadOperation: ...

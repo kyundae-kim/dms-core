@@ -319,7 +319,7 @@ def test_upload_document_cleans_up_object_when_metadata_save_fails() -> None:
     )
 
 
-def test_delete_document_soft_delete_marks_metadata_and_removes_content(
+def test_delete_document_soft_delete_marks_metadata_and_preserves_content(
     stores: tuple[InMemoryMetadataStore, InMemoryObjectStore],
 ) -> None:
     metadata_store, object_store = stores
@@ -344,7 +344,7 @@ def test_delete_document_soft_delete_marks_metadata_and_removes_content(
     assert deleted.deleted is True
     assert deleted.hard_deleted is False
     assert deleted.status == DocumentStatus.DELETED
-    assert object_store.object_exists("doc-1", storage_key) is False
+    assert object_store.get_object("doc-1", storage_key).content == b"payload"
     assert (
         metadata_store.get_metadata("doc-1", partition=DEFAULT_PARTITION).status
         == DocumentStatus.DELETED
@@ -378,7 +378,7 @@ def test_delete_document_hard_delete_removes_metadata(
         metadata_store.get_metadata("doc-1", partition=DEFAULT_PARTITION)
 
 
-def test_delete_document_soft_delete_failure_leaves_deleting_status() -> None:
+def test_delete_document_soft_delete_failure_preserves_document() -> None:
     metadata_store = FailingMarkDeletedStore()
     object_store = InMemoryObjectStore()
     sdk = DefaultDocumentManagementSDK(
@@ -394,13 +394,12 @@ def test_delete_document_soft_delete_failure_leaves_deleting_status() -> None:
         partition=DEFAULT_PARTITION,
     )
 
-    with pytest.raises(ConsistencyError):
+    with pytest.raises(MetadataStoreError):
         sdk.delete_document("doc-1", partition=DEFAULT_PARTITION)
 
-    assert (
-        metadata_store.get_metadata("doc-1", partition=DEFAULT_PARTITION).status
-        == DocumentStatus.DELETING
-    )
+    metadata = metadata_store.get_metadata("doc-1", partition=DEFAULT_PARTITION)
+    assert metadata.status is DocumentStatus.AVAILABLE
+    assert object_store.get_object("doc-1", metadata.storage_key).content == b"payload"
 
 
 def test_delete_document_hard_delete_failure_leaves_deleting_status() -> None:
@@ -445,7 +444,7 @@ def test_delete_document_storage_failure_marks_metadata_failed() -> None:
     )
 
     with pytest.raises(StorageError):
-        sdk.delete_document("doc-1", partition=DEFAULT_PARTITION)
+        sdk.delete_document("doc-1", hard_delete=True, partition=DEFAULT_PARTITION)
 
     failed_metadata = metadata_store.get_metadata("doc-1", partition=DEFAULT_PARTITION)
     assert failed_metadata.status == DocumentStatus.FAILED
