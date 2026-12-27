@@ -15,7 +15,6 @@ from test_dms.sdk_test_support import (
 _REMOVED_REQUEST_TYPES = {
     "UploadDocumentBoundedStreamRequest",
     "UploadDocumentUnknownSizeStreamRequest",
-    "AsyncUploadDocumentStreamRequest",
     "AsyncUploadDocumentBoundedStreamRequest",
     "AsyncUploadDocumentUnknownSizeStreamRequest",
 }
@@ -31,9 +30,7 @@ _REMOVED_METHODS = {
 }
 
 
-def test_public_upload_surface_excludes_unknown_bounded_and_async_input_streams() -> (
-    None
-):
+def test_public_upload_surface_excludes_unknown_and_bounded_input_streams() -> None:
     assert _REMOVED_REQUEST_TYPES.isdisjoint(vars(dms))
     assert {
         "ScopedDocumentManagementSDK",

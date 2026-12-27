@@ -1,6 +1,6 @@
 # Document Management Service
 
-호스트 애플리케이션이 제공하는 문서 정보 저장소와 문서 본문 저장소를 통해 문서 등록·조회·삭제·복구를 수행하는 동기 Python SDK입니다.
+호스트 애플리케이션이 제공하는 문서 정보 저장소와 본문 저장소로 문서를 등록·조회·삭제·복구하는 Python SDK입니다. 동기와 네이티브 비동기 API를 제공합니다.
 
 `dms`는 독립 실행형 API 서버가 아니라 다른 프로젝트에서 import 해서 사용하는 라이브러리입니다.
 
@@ -66,7 +66,7 @@ result = sdk.upload_document(
 
 공개 API는 package root의 export와 공개 계약 테스트를 기준으로 관리합니다.
 
-기본 import 경계는 `from dms import ...`이며, 내부 adapter와 저장소 구현은 공개 API로 간주하지 않습니다. API 문서 끝의 추적성 매트릭스는 각 공개 영역을 구현 파일, 검증 테스트, 실행 예제에 연결합니다.
+기본 import 경계는 `from dms import ...`입니다. 요구사항별 검증 결과는 [검증 기록](harness/VERIFICATION.md)에 있습니다.
 
 ## Integration boundary
 
@@ -76,9 +76,44 @@ result = sdk.upload_document(
 - 주입된 저장소 연결과 버킷의 수명은 호스트가 관리합니다.
 - SDK가 문서 처리 중 직접 연 파일·본문 스트림은 SDK가 닫고, 호출자가 제공한 스트림과 출력 대상은 닫지 않습니다.
 
-### 이전 비동기 SDK에서 전환
+### 비동기 SDK
 
-호스트에서 `sqlalchemy.create_engine()`으로 동기 엔진을 생성하고 위의 팩터리 예제를 사용합니다. PostgreSQL은 `postgresql+psycopg`, SQLite는 `sqlite` 드라이버를 사용합니다. 문서 작업은 직접 호출하고, 본문은 `get_document_content_stream()`의 컨텍스트 관리자 또는 `iter_document_chunks()`에서 읽습니다. 기존 문서·객체·멱등성 기록은 같은 스키마와 버킷을 사용해 이어서 읽을 수 있습니다.
+`sqlalchemy.ext.asyncio.create_async_engine()`으로 생성한 엔진과 MinIO 클라이언트를 `AsyncDocumentManagementSDKFactory`에 전달합니다. PostgreSQL은 `postgresql+asyncpg`, SQLite는 `sqlite+aiosqlite`를 사용할 수 있습니다. MinIO의 블로킹 작업은 작업 스레드에서 실행합니다. 동기 SDK에서 만든 문서·객체·업로드 기록은 같은 스키마와 버킷에서 읽을 수 있습니다.
+
+```python
+from dms import AsyncDocumentManagementSDKFactory, AsyncUploadDocumentStreamRequest
+from dms import DocumentPartition
+
+
+async def register_and_read(engine, minio_client, reader, size, sink):
+    sdk = await AsyncDocumentManagementSDKFactory(
+        engine=engine,
+        minio_client=minio_client,
+        bucket_name="documents",
+    ).create()
+    partition = DocumentPartition.personal("user-123")
+    result = await sdk.upload_document_stream(
+        AsyncUploadDocumentStreamRequest(
+            stream=reader,
+            size=size,
+            filename="report.pdf",
+            content_type="application/pdf",
+        ),
+        partition=partition,
+    )
+    async with await sdk.get_document_content_stream(
+        result.document_id, partition=partition
+    ) as content:
+        async for chunk in content:
+            await sink.write(chunk)
+    return result
+```
+
+- `reader`는 `await reader.read(size)`로 바이트를 제공하는 호출자 소유 입력입니다. 이미 구현한 비동기 저장소는 `AsyncDocumentManagementSDK.from_async_components()`에 주입할 수 있습니다.
+- 비동기 접근 정책은 `AsyncDocumentAccessPolicy`의 `allows()`로 구현하고 호출별 `AccessContext`를 전달합니다.
+- 목록과 복구 대상 전체는 `async for`로 `iter_documents()`와 `iter_recovery_candidates()`를 순회할 수 있습니다.
+- SDK가 연 본문은 소진·읽기 실패·읽기 취소 시 정리합니다. 조기 종료에는 `async with` 또는 `await stream.aclose()`를 사용합니다.
+- 정책 판정 뒤 시작한 등록·삭제·초기화·복구가 취소되면 저장 작업과 실패 정리를 마친 뒤 `CancelledError`를 전달합니다. 재호출 시 문서나 업로드 상태를 확인할 수 있습니다.
 
 ## 공개 문서 정보와 삭제 조회
 
@@ -108,15 +143,15 @@ result = sdk.upload_document(
 
 ## 업로드와 본문 스트리밍
 
-- 업로드 입력은 메모리 바이트, 파일 경로, 정확한 크기가 선언된 동기 바이너리 스트림의 세 범주를 지원합니다. 파일 경로는 SDK가 열고 닫으며, 호출자가 제공한 스트림은 SDK가 닫지 않습니다.
+- 업로드는 메모리 바이트, 파일 경로 및 정확한 크기를 선언한 바이너리 스트림을 받습니다. 파일 경로는 SDK가 열고 닫으며, 제공된 스트림은 호출자가 관리합니다.
 - 스트림 등록은 선언된 양수 크기까지 읽은 뒤 입력이 끝났는지 확인합니다. 일찍 끝나거나 여분의 데이터가 있으면 생성된 객체를 정리하고 `ValidationError`를 반환합니다. 최대 파일 크기는 조립 시 설정한 공통 정책으로 적용합니다.
 - 새 등록 시 내부 저장 키는 등록 시도별로 발급됩니다. 관리·복구에 필요한 키는 문서 정보에서 조회할 수 있습니다.
-- `get_document_content_stream(...)`은 본문을 청크로 읽는 스트림을 반환합니다. 컨텍스트 관리자로 사용하거나 `close()`를 호출해 조기 종료할 수 있습니다.
+- 본문은 `get_document_content_stream(...)`에서 청크로 읽습니다. 조기 종료에는 컨텍스트 관리자 또는 동기의 `close()`와 비동기의 `aclose()`를 사용합니다.
 
 ### 업로드 API 축소 이전 안내
 
-- 크기를 알 수 없는 입력은 호출자가 임시 파일 등으로 먼저 크기를 확정한 뒤 파일 또는 동기 스트림 등록 경로를 사용해야 합니다.
-- `UploadDocumentStreamRequest`와 `upload_document_stream(...)`을 사용하는 호출자는 정확한 `size`를 제공해야 합니다.
+- 크기를 알 수 없는 입력은 파일 등으로 크기를 확정한 뒤 등록합니다.
+- `UploadDocumentStreamRequest` 및 `AsyncUploadDocumentStreamRequest`에는 정확한 `size`를 제공합니다.
 
 ## v0.4 공개 반환값 이전 안내
 
@@ -126,8 +161,7 @@ result = sdk.upload_document(
 
 ## Document guide
 
-- 제품 요구사항: `docs/prd.md`
-- 소프트웨어 요구사항: `docs/srs.md`
+- [개발 목표와 요구사항](harness/GOAL.md)
 
 ## Integration tests
 

@@ -45,7 +45,7 @@ def cursor(value: object) -> str:
         {"v": True, "t": datetime.now(UTC).isoformat(), "i": "d", "s": None},
         {
             "v": 1,
-            "t": datetime.now().isoformat(),  # noqa: DTZ005 - deliberately naive
+            "t": datetime.now(UTC).replace(tzinfo=None).isoformat(),
             "i": "d",
             "s": None,
         },

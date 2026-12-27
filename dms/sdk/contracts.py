@@ -1,11 +1,12 @@
 from __future__ import annotations
 
+import asyncio
+import inspect
 import logging
-from collections.abc import Iterator, Mapping
+from collections.abc import AsyncIterator, Iterator, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from hashlib import sha256
-from inspect import iscoroutine
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any, BinaryIO, Protocol, runtime_checkable
@@ -136,6 +137,19 @@ class DocumentAccessPolicy(Protocol):
     ) -> bool: ...
 
 
+@runtime_checkable
+class AsyncDocumentAccessPolicy(Protocol):
+    """Async host-provided authorization policy for native async SDK calls."""
+
+    async def allows(
+        self,
+        *,
+        operation: str,
+        context: AccessContext | None,
+        metadata: PublicDocumentMetadata | None,
+    ) -> bool: ...
+
+
 AccessPolicy = DocumentAccessPolicy
 
 
@@ -180,9 +194,42 @@ def _enforce_access(
             context=context,
             metadata=projected,
         )
-        if iscoroutine(allowed):
+        if inspect.iscoroutine(allowed):
             allowed.close()
             raise TypeError("access policy must return a boolean")
+    except Exception as exc:  # noqa: BLE001 - isolate host policy failures
+        _raise_access_denied(metadata, cause=exc)
+    if allowed is not True:
+        _raise_access_denied(metadata)
+
+
+async def _enforce_access_async(
+    access_policy: AsyncDocumentAccessPolicy | DocumentAccessPolicy | None,
+    *,
+    operation: str,
+    context: AccessContext | None,
+    metadata: DocumentMetadata | PublicDocumentMetadata | None,
+) -> None:
+    if access_policy is None:
+        return
+    projected = _project_access_metadata(metadata)
+    try:
+        allows = access_policy.allows
+        if inspect.iscoroutinefunction(allows):
+            allowed = allows(
+                operation=operation,
+                context=context,
+                metadata=projected,
+            )
+        else:
+            allowed = await asyncio.to_thread(
+                allows,
+                operation=operation,
+                context=context,
+                metadata=projected,
+            )
+        if inspect.isawaitable(allowed):
+            allowed = await allowed
     except Exception as exc:  # noqa: BLE001 - isolate host policy failures
         _raise_access_denied(metadata, cause=exc)
     if allowed is not True:
@@ -378,6 +425,17 @@ class DocumentManagementClient(
     Protocol,
 ):
     pass
+
+
+class AsyncDocumentIterator(Protocol):
+    def __call__(
+        self,
+        *,
+        partition: DocumentPartition,
+        status: DocumentStatus | None = None,
+        page_size: int = 100,
+        access_context: AccessContext | None = None,
+    ) -> AsyncIterator[PublicDocumentMetadata]: ...
 
 
 def _serialize_datetime(value: datetime) -> str:
