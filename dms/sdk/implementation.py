@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import asyncio
 import hashlib
 import logging
 import mimetypes
@@ -8,7 +7,7 @@ from collections.abc import Callable, Iterator, Mapping
 from contextvars import ContextVar
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, BinaryIO, TypeAlias, TypeVar
+from typing import Any, BinaryIO, TypeVar
 
 from dms.domain.interfaces import MetadataStore, ObjectStore, UploadOperationStore
 from dms.domain.models import DocumentMetadata, DocumentPartition, DocumentStatus
@@ -24,9 +23,7 @@ from dms.sdk.contracts import (
     build_log_extra,
     partition_operation_scope_prefix,
 )
-from dms.sdk.documents import (
-    DocumentService,
-)
+from dms.sdk.documents import DocumentService
 from dms.sdk.errors import (
     ConsistencyError,
     DataResetError,
@@ -37,7 +34,6 @@ from dms.sdk.errors import (
 )
 from dms.sdk.reconciliation import ReconciliationCoordinator
 from dms.sdk.types import (
-    AsyncDocumentContentStream,
     BatchReconciliationResult,
     DataResetResult,
     DeleteDocumentResult,
@@ -58,7 +54,7 @@ from dms.sdk.types import (
 from dms.sdk.upload import UploadService
 
 ObservedResult = TypeVar("ObservedResult")
-ObserverConditions: TypeAlias = (
+type ObserverConditions = (
     Mapping[str, object] | Callable[[object], Mapping[str, object]]
 )
 _recovery_access_context: ContextVar[AccessContext | None] = ContextVar(
@@ -151,39 +147,40 @@ class DefaultDocumentManagementSDK(_LoggingMixin):
         partition: DocumentPartition,
         access_context: AccessContext | None = None,
     ) -> UploadDocumentResult:
-        _validate_partition(partition)
-        self._require_access("upload", access_context, None)
-        source_path = Path(path)
-        resolved_filename = source_path.name if filename is None else filename
-        resolved_content_type = (
-            content_type
-            if content_type is not None
-            else (
-                mimetypes.guess_type(resolved_filename)[0] or "application/octet-stream"
+        def upload() -> UploadDocumentResult:
+            _validate_partition(partition)
+            self._require_access("upload", access_context, None)
+            source_path = Path(path)
+            resolved_filename = source_path.name if filename is None else filename
+            resolved_content_type = (
+                content_type
+                if content_type is not None
+                else mimetypes.guess_type(resolved_filename)[0]
+                or "application/octet-stream"
             )
-        )
 
-        try:
-            size = source_path.stat().st_size
-            with source_path.open("rb") as stream:
-                return self.upload_document_stream(
-                    UploadDocumentStreamRequest(
-                        stream=stream,
-                        size=size,
-                        filename=resolved_filename,
-                        content_type=resolved_content_type,
-                        document_id=document_id,
-                        metadata=metadata,
-                        created_by=created_by,
-                    ),
-                    partition=partition,
-                    access_context=access_context,
-                )
-        except OSError as exc:
-            raise StorageError(
-                f"Failed to read document file: {source_path}",
-                document_id=document_id,
-            ) from exc
+            try:
+                size = source_path.stat().st_size
+                with source_path.open("rb") as stream:
+                    return self._uploads.upload_document_stream(
+                        UploadDocumentStreamRequest(
+                            stream=stream,
+                            size=size,
+                            filename=resolved_filename,
+                            content_type=resolved_content_type,
+                            document_id=document_id,
+                            metadata=metadata,
+                            created_by=created_by,
+                        ),
+                        partition=partition,
+                    )
+            except OSError as exc:
+                raise StorageError(
+                    f"Failed to read document file: {source_path}",
+                    document_id=document_id,
+                ) from exc
+
+        return self._run_observed("upload", upload, document_id=document_id)
 
     def upload_document_stream(
         self,
@@ -739,10 +736,7 @@ class DefaultDocumentManagementSDK(_LoggingMixin):
             partition=partition,
             access_context=access_context,
         )
-        try:
-            yield from source.iter_chunks(chunk_size)
-        finally:
-            source.close()
+        yield from source.iter_chunks_closing(chunk_size)
 
     def copy_document_to(
         self,
@@ -802,33 +796,6 @@ class DefaultDocumentManagementSDK(_LoggingMixin):
             bytes_copied=copied,
             checksum=checksum,
             checksum_verified=checksum_verified,
-        )
-
-    async def get_document_content_async_stream(
-        self,
-        document_id: str,
-        *,
-        chunk_size: int = 65536,
-        partition: DocumentPartition,
-        access_context: AccessContext | None = None,
-    ) -> AsyncDocumentContentStream:
-        open_task = asyncio.create_task(
-            asyncio.to_thread(
-                self.get_document_content_stream,
-                document_id,
-                chunk_size=chunk_size,
-                partition=partition,
-                access_context=access_context,
-            )
-        )
-        try:
-            source = await asyncio.shield(open_task)
-        except asyncio.CancelledError:
-            source = await open_task
-            await asyncio.to_thread(source.close)
-            raise
-        return AsyncDocumentContentStream(
-            document_id=document_id, _source=source, chunk_size=chunk_size
         )
 
     def delete_document(

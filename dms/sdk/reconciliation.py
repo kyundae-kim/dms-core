@@ -2,10 +2,12 @@ from __future__ import annotations
 
 import inspect
 from collections.abc import Awaitable, Callable
+from dataclasses import replace
 
 from dms.domain.interfaces import (
     AsyncMetadataStore,
     AsyncObjectStore,
+    AsyncVersionMetadataStore,
     MetadataStore,
     ObjectStore,
 )
@@ -19,6 +21,7 @@ from dms.sdk.errors import (
 )
 from dms.sdk.types import (
     BatchReconciliationResult,
+    DeleteDocumentResult,
     DocumentInspection,
     ReconciliationPlan,
     ReconciliationResult,
@@ -26,6 +29,16 @@ from dms.sdk.types import (
     RecoveryAuditEvent,
     RecoveryIssue,
 )
+
+
+def _recovery_issue(status: DocumentStatus, *, object_exists: bool) -> RecoveryIssue:
+    if status is DocumentStatus.DELETING:
+        return RecoveryIssue.DELETION_INCOMPLETE
+    if not object_exists:
+        return RecoveryIssue.OBJECT_MISSING
+    if status is DocumentStatus.FAILED:
+        return RecoveryIssue.FAILED_STATUS
+    return RecoveryIssue.NONE
 
 
 class ReconciliationCoordinator:
@@ -86,22 +99,13 @@ class ReconciliationCoordinator:
             raise StorageError(
                 f"Failed to inspect document content for {document_id}"
             ) from exc
-        if metadata.status is DocumentStatus.DELETED and not object_exists:
-            consistent, issue = True, RecoveryIssue.NONE
-        elif not object_exists:
-            consistent, issue = False, RecoveryIssue.OBJECT_MISSING
-        elif metadata.status is DocumentStatus.DELETING:
-            consistent, issue = False, RecoveryIssue.DELETION_INCOMPLETE
-        elif metadata.status is DocumentStatus.FAILED:
-            consistent, issue = False, RecoveryIssue.FAILED_STATUS
-        else:
-            consistent, issue = True, RecoveryIssue.NONE
+        issue = _recovery_issue(metadata.status, object_exists=object_exists)
         return DocumentInspection(
             document_id=document_id,
             metadata_exists=True,
             object_exists=object_exists,
             status=metadata.status,
-            consistent=consistent,
+            consistent=issue is RecoveryIssue.NONE,
             issue=issue,
             storage_key=metadata.storage_key,
         )
@@ -194,7 +198,15 @@ class ReconciliationCoordinator:
                 document_id=document_id,
                 action=action,
                 applied=not dry_run,
-                inspection=self._inspect_override(document_id, partition=partition),
+                inspection=replace(
+                    inspection,
+                    object_exists=dry_run,
+                    storage_key=storage_key,
+                    consistent=not dry_run,
+                    issue=RecoveryIssue.METADATA_MISSING
+                    if dry_run
+                    else RecoveryIssue.NONE,
+                ),
             )
         if not inspection.metadata_exists:
             raise DocumentNotFoundError(
@@ -229,9 +241,12 @@ class ReconciliationCoordinator:
                         f"Failed to complete deletion for {document_id}"
                     ) from exc
         elif action is RecoveryAction.MARK_FAILED:
-            if inspection.object_exists is not False:
+            if (
+                inspection.issue is not RecoveryIssue.OBJECT_MISSING
+                or inspection.status is DocumentStatus.DELETED
+            ):
                 raise ValidationError(
-                    "mark failed requires existing metadata and an absent object"
+                    "mark failed requires an absent object and a document outside deletion"
                 )
             if not dry_run:
                 self._set_failed(
@@ -363,22 +378,20 @@ class AsyncReconciliationCoordinator:
         *,
         metadata_store: AsyncMetadataStore,
         object_store: AsyncObjectStore,
-        inspect_override: Callable[[str], Awaitable[DocumentInspection]],
-        reconcile_override: Callable[..., Awaitable[ReconciliationResult]],
         list_candidates: Callable[..., Awaitable[list[DocumentMetadata]]],
         get_metadata: Callable[[str], Awaitable[DocumentMetadata]],
         set_failed: Callable[
             [DocumentMetadata, DocumentStatus], Awaitable[DocumentMetadata]
         ],
+        hard_delete: Callable[..., Awaitable[DeleteDocumentResult]],
         emit_audit: Callable[[RecoveryAuditEvent], object],
     ) -> None:
         self._metadata_store = metadata_store
         self._object_store = object_store
-        self._inspect_override = inspect_override
-        self._reconcile_override = reconcile_override
         self._list_candidates = list_candidates
         self._get_metadata = get_metadata
         self._set_failed = set_failed
+        self._hard_delete = hard_delete
         self._emit_audit = emit_audit
 
     async def inspect_document(
@@ -389,10 +402,17 @@ class AsyncReconciliationCoordinator:
     ) -> DocumentInspection:
         _validate_partition(partition)
         try:
-            metadata = await self._metadata_store.get_metadata(
-                document_id,
-                partition=partition,
-            )
+            store = self._metadata_store
+            if isinstance(store, AsyncVersionMetadataStore):
+                snapshots = await store.list_versions(document_id, partition=partition)
+                metadata = snapshots[0].metadata
+                pending_purge = await store.has_pending_purge(
+                    document_id, partition=partition
+                )
+            else:
+                metadata = await store.get_metadata(document_id, partition=partition)
+                snapshots = []
+                pending_purge = False
         except LookupError:
             return DocumentInspection(
                 document_id=document_id,
@@ -412,28 +432,38 @@ class AsyncReconciliationCoordinator:
                 document_id,
                 metadata.storage_key,
             )
+            existing = {metadata.storage_key: object_exists}
+            for snapshot in snapshots:
+                key = snapshot.metadata.storage_key
+                if key not in existing:
+                    existing[key] = await self._object_store.object_exists(
+                        document_id, key
+                    )
+            missing_versions = tuple(
+                snapshot.number
+                for snapshot in snapshots
+                if not existing[snapshot.metadata.storage_key]
+            )
         except Exception as exc:
             raise StorageError(
                 f"Failed to inspect document content for {document_id}"
             ) from exc
-        if metadata.status is DocumentStatus.DELETED and not object_exists:
-            consistent, issue = True, RecoveryIssue.NONE
-        elif not object_exists:
-            consistent, issue = False, RecoveryIssue.OBJECT_MISSING
-        elif metadata.status is DocumentStatus.DELETING:
-            consistent, issue = False, RecoveryIssue.DELETION_INCOMPLETE
-        elif metadata.status is DocumentStatus.FAILED:
-            consistent, issue = False, RecoveryIssue.FAILED_STATUS
-        else:
-            consistent, issue = True, RecoveryIssue.NONE
+        issue = (
+            RecoveryIssue.DELETION_INCOMPLETE
+            if pending_purge
+            else _recovery_issue(
+                metadata.status, object_exists=object_exists and not missing_versions
+            )
+        )
         return DocumentInspection(
             document_id=document_id,
             metadata_exists=True,
             object_exists=object_exists,
             status=metadata.status,
-            consistent=consistent,
+            consistent=issue is RecoveryIssue.NONE,
             issue=issue,
             storage_key=metadata.storage_key,
+            missing_versions=missing_versions,
         )
 
     async def reconcile_document(
@@ -445,6 +475,7 @@ class AsyncReconciliationCoordinator:
         dry_run: bool = False,
         actor: str | None = None,
         partition: DocumentPartition,
+        expected_status: DocumentStatus | None = None,
     ) -> ReconciliationResult:
         try:
             result = await self._apply(
@@ -453,6 +484,7 @@ class AsyncReconciliationCoordinator:
                 storage_key=storage_key,
                 dry_run=dry_run,
                 partition=partition,
+                expected_status=expected_status,
             )
         except Exception as exc:
             await self._emit(
@@ -488,14 +520,13 @@ class AsyncReconciliationCoordinator:
         storage_key: str | None,
         dry_run: bool,
         partition: DocumentPartition,
+        expected_status: DocumentStatus | None,
     ) -> ReconciliationResult:
         _validate_partition(partition)
         if not isinstance(action, RecoveryAction):
             raise ValidationError("action must be a RecoveryAction")
-        inspection = await self._inspect_override(document_id, partition=partition)
+        inspection = await self.inspect_document(document_id, partition=partition)
         if action is RecoveryAction.PURGE_ORPHAN_OBJECT:
-            if inspection.metadata_exists:
-                raise ValidationError("orphan purge requires absent metadata")
             if storage_key is None or not storage_key.strip():
                 raise ValidationError("storage_key is required for orphan purge")
             expected_prefix = f"{partition_storage_prefix(partition)}{document_id}/"
@@ -503,6 +534,21 @@ class AsyncReconciliationCoordinator:
                 raise ValidationError(
                     "storage_key does not belong to the document partition namespace"
                 )
+            if inspection.metadata_exists:
+                store = self._metadata_store
+                referenced = storage_key == inspection.storage_key
+                if isinstance(store, AsyncVersionMetadataStore):
+                    snapshots = await store.list_versions(
+                        document_id, partition=partition
+                    )
+                    referenced = any(
+                        snapshot.metadata.storage_key == storage_key
+                        for snapshot in snapshots
+                    )
+                if referenced:
+                    raise ValidationError(
+                        "the supplied storage key belongs to a document version"
+                    )
             try:
                 exists = await self._object_store.object_exists(
                     document_id, storage_key
@@ -526,9 +572,16 @@ class AsyncReconciliationCoordinator:
                 document_id=document_id,
                 action=action,
                 applied=not dry_run,
-                inspection=await self._inspect_override(
-                    document_id,
-                    partition=partition,
+                inspection=DocumentInspection(
+                    document_id=document_id,
+                    metadata_exists=False,
+                    status=None,
+                    object_exists=dry_run,
+                    storage_key=storage_key,
+                    consistent=not dry_run,
+                    issue=RecoveryIssue.METADATA_MISSING
+                    if dry_run
+                    else RecoveryIssue.NONE,
                 ),
             )
         if not inspection.metadata_exists:
@@ -536,48 +589,63 @@ class AsyncReconciliationCoordinator:
                 f"Document not found: {document_id}",
                 document_id=document_id,
             )
+        if expected_status is not None and inspection.status is not expected_status:
+            raise ValidationError("document status changed after recovery was planned")
+        if storage_key is not None and inspection.storage_key != storage_key:
+            raise ValidationError("document content changed after recovery was planned")
         if action in (
             RecoveryAction.COMPLETE_DELETION_SOFT,
             RecoveryAction.COMPLETE_DELETION_HARD,
         ):
+            store = self._metadata_store
+            pending_purge = isinstance(
+                store, AsyncVersionMetadataStore
+            ) and await store.has_pending_purge(document_id, partition=partition)
+            hard_delete = action is RecoveryAction.COMPLETE_DELETION_HARD
+            if pending_purge and not hard_delete:
+                raise ValidationError(
+                    "a hard deletion cannot be completed as a soft deletion"
+                )
+            if inspection.status is not DocumentStatus.DELETING and not pending_purge:
+                raise ValidationError("completion requires a pending deletion")
+            if hard_delete and not pending_purge and inspection.object_exists:
+                raise ValidationError(
+                    "legacy hard deletion completion requires an absent current object"
+                )
+            if not dry_run:
+                metadata = await self._get_metadata(document_id, partition=partition)
+                if (
+                    metadata.status is not inspection.status
+                    or metadata.storage_key != inspection.storage_key
+                ):
+                    raise ValidationError("document changed while checking deletion")
+                if hard_delete:
+                    await self._hard_delete(metadata, hard_delete=True)
+                else:
+                    await self._set_failed(metadata, DocumentStatus.DELETED)
+        elif action is RecoveryAction.MARK_FAILED:
             if (
-                inspection.status is not DocumentStatus.DELETING
-                or inspection.object_exists is not False
+                inspection.issue is not RecoveryIssue.OBJECT_MISSING
+                or inspection.status is DocumentStatus.DELETED
             ):
                 raise ValidationError(
-                    "completion requires DELETING metadata and an absent object"
+                    "mark failed requires an absent object and a document outside deletion"
                 )
             if not dry_run:
-                try:
-                    if action is RecoveryAction.COMPLETE_DELETION_HARD:
-                        await self._metadata_store.hard_delete(
-                            document_id,
-                            partition=partition,
-                        )
-                    else:
-                        await self._metadata_store.mark_deleted(
-                            document_id,
-                            partition=partition,
-                        )
-                except Exception as exc:
-                    raise MetadataStoreError(
-                        f"Failed to complete deletion for {document_id}"
-                    ) from exc
-        elif action is RecoveryAction.MARK_FAILED:
-            if inspection.object_exists is not False:
-                raise ValidationError(
-                    "mark failed requires existing metadata and an absent object"
-                )
-            if not dry_run:
-                await self._set_failed(
-                    await self._get_metadata(document_id, partition=partition),
-                    DocumentStatus.FAILED,
-                )
+                metadata = await self._get_metadata(document_id, partition=partition)
+                if (
+                    metadata.status is not inspection.status
+                    or metadata.storage_key != inspection.storage_key
+                ):
+                    raise ValidationError(
+                        "document changed while checking missing content"
+                    )
+                await self._set_failed(metadata, DocumentStatus.FAILED)
         return ReconciliationResult(
             document_id=document_id,
             action=action,
             applied=not dry_run,
-            inspection=await self._inspect_override(
+            inspection=await self.inspect_document(
                 document_id,
                 partition=partition,
             ),
@@ -603,6 +671,7 @@ class AsyncReconciliationCoordinator:
                 storage_key=item.storage_key,
                 actor=actor,
                 partition=partition,
+                expected_status=plan.status,
             )
             for item in plan.items
         ]
@@ -646,6 +715,7 @@ class AsyncReconciliationCoordinator:
                 dry_run=dry_run,
                 actor=actor,
                 partition=partition,
+                expected_status=status,
             )
             for item in selected
         ]
@@ -668,19 +738,21 @@ class AsyncReconciliationCoordinator:
         dry_run: bool = False,
         actor: str | None = None,
         partition: DocumentPartition,
+        expected_status: DocumentStatus | None = None,
     ) -> ReconciliationResult:
         try:
-            return await self._reconcile_override(
+            return await self.reconcile_document(
                 document_id,
                 action,
                 storage_key=storage_key,
                 dry_run=dry_run,
                 actor=actor,
                 partition=partition,
+                expected_status=expected_status,
             )
         except Exception as exc:  # noqa: BLE001 - each recovery item is isolated
             try:
-                inspection = await self._inspect_override(
+                inspection = await self.inspect_document(
                     document_id,
                     partition=partition,
                 )

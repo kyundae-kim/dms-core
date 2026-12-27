@@ -22,7 +22,7 @@ from dms.infrastructure.storage.minio import (
     MinioObjectStore,
 )
 from dms.sdk.async_sdk import AsyncDocumentManagementSDK
-from dms.sdk.contracts import AccessPolicy, OperationObserver
+from dms.sdk.contracts import AccessPolicy, AsyncDocumentAccessPolicy, OperationObserver
 from dms.sdk.errors import ConfigurationError
 from dms.sdk.implementation import DefaultDocumentManagementSDK
 from dms.sdk.types import RecoveryAuditEvent
@@ -87,8 +87,6 @@ class DocumentManagementSDKFactory:
 
     The factory adapts the supplied clients into the SDK's storage ports. It does
     not create or close either client; their lifecycle remains with the caller.
-    Class-level convenience entrypoints cover both client-based and already-adapted
-    component-based assembly.
     """
 
     engine: Engine
@@ -144,7 +142,7 @@ class AsyncDocumentManagementSDKFactory:
     logger: logging.Logger | None = None
     max_file_size: int | None = None
     recovery_audit_hook: Callable[[RecoveryAuditEvent], object] | None = None
-    access_policy: AccessPolicy | None = None
+    access_policy: AsyncDocumentAccessPolicy | AccessPolicy | None = None
     operation_observer: OperationObserver | None = None
 
     def __post_init__(self) -> None:
@@ -157,8 +155,8 @@ class AsyncDocumentManagementSDKFactory:
         if not self.bucket_name.strip():
             raise ConfigurationError("bucket_name is required to build the DMS SDK")
 
-    def create(self) -> AsyncDocumentManagementSDK:
-        """Build a lazy async SDK; initialization occurs on first await."""
+    async def create(self) -> AsyncDocumentManagementSDK:
+        """Initialize the adapters before accepting document operations."""
         dialect = self.engine.dialect.name
         if dialect == "postgresql":
             metadata_store = AsyncPostgresMetadataStore(self.engine)
@@ -174,12 +172,10 @@ class AsyncDocumentManagementSDKFactory:
             bucket_name=self.bucket_name,
         )
 
-        async def initialize() -> None:
-            await object_store.initialize()
-            await metadata_store.initialize()
-            await operation_store.initialize()
-
-        sdk = AsyncDocumentManagementSDK.from_async_components(
+        await object_store.initialize()
+        await metadata_store.initialize()
+        await operation_store.initialize()
+        return AsyncDocumentManagementSDK(
             metadata_store=metadata_store,
             object_store=object_store,
             operation_store=operation_store,
@@ -188,10 +184,7 @@ class AsyncDocumentManagementSDKFactory:
             recovery_audit_hook=self.recovery_audit_hook,
             access_policy=self.access_policy,
             operation_observer=self.operation_observer,
-            initialize=initialize,
         )
-        return sdk
 
     async def create_async(self) -> AsyncDocumentManagementSDK:
-        """Build and initialize the async SDK before returning it."""
-        return await self.create().ready()
+        return await self.create()

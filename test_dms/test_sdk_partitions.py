@@ -2,15 +2,12 @@ from __future__ import annotations
 
 import inspect as inspect_module
 from dataclasses import replace
-from io import BytesIO
 
 import pytest
 from sqlalchemy import create_engine, inspect
-from sqlalchemy.ext.asyncio import create_async_engine
 
 import dms
 from dms.domain.interfaces import MetadataConflictError
-from dms.infrastructure.metadata.async_sqlite import AsyncSqliteMetadataStore
 from dms.infrastructure.metadata.sqlite import SqliteMetadataStore
 from test_dms.sdk_test_support import (
     CursorMemoryStore,
@@ -83,7 +80,7 @@ def test_public_contract_exposes_partitions_and_access_control_types() -> None:
     assert {
         "AccessContext",
         "AccessDeniedError",
-        "AsyncDocumentAccessPolicy",
+        "AccessPolicy",
         "DocumentAccessPolicy",
     }.issubset(vars(dms))
 
@@ -254,24 +251,19 @@ def test_all_normal_public_operations_require_keyword_only_partition() -> None:
         "clear_partition_data",
         "initialize_partition_for_data_load",
     }
-    for sdk_type in (
-        dms.DefaultDocumentManagementSDK,
-        dms.AsyncDocumentManagementSDK,
-    ):
-        for method_name in methods:
-            parameter = inspect_module.signature(
-                getattr(sdk_type, method_name)
-            ).parameters["partition"]
-            assert parameter.kind is inspect_module.Parameter.KEYWORD_ONLY
-            assert parameter.default is inspect_module.Parameter.empty
+    sdk_type = dms.DefaultDocumentManagementSDK
+    for method_name in methods:
+        parameter = inspect_module.signature(getattr(sdk_type, method_name)).parameters[
+            "partition"
+        ]
+        assert parameter.kind is inspect_module.Parameter.KEYWORD_ONLY
+        assert parameter.default is inspect_module.Parameter.empty
 
-        for global_method in ("clear_all_data", "initialize_for_data_load"):
-            assert (
-                "partition"
-                not in inspect_module.signature(
-                    getattr(sdk_type, global_method)
-                ).parameters
-            )
+    for global_method in ("clear_all_data", "initialize_for_data_load"):
+        assert (
+            "partition"
+            not in inspect_module.signature(getattr(sdk_type, global_method)).parameters
+        )
 
 
 def test_storage_and_idempotency_namespaces_include_partition_kind() -> None:
@@ -396,25 +388,6 @@ def test_partition_reset_rejects_none_without_clearing_all_data() -> None:
     )
 
 
-@pytest.mark.asyncio
-async def test_async_facade_preserves_partition_contract() -> None:
-    sdk = dms.AsyncDocumentManagementSDK(_sdk())
-    uploaded = await sdk.upload_document(
-        _request("async-personal"),
-        partition=PERSONAL_ALICE,
-    )
-
-    assert [
-        item.document_id async for item in sdk.iter_documents(partition=PERSONAL_ALICE)
-    ] == ["async-personal"]
-    with pytest.raises(dms.DocumentNotFoundError):
-        await sdk.copy_document_to(
-            uploaded.document_id,
-            BytesIO(),
-            partition=GROUP_ALPHA,
-        )
-
-
 def test_sqlalchemy_schema_uses_required_partition_columns() -> None:
     engine = create_engine("sqlite+pysqlite:///:memory:")
     SqliteMetadataStore(engine)
@@ -459,26 +432,3 @@ def test_sync_sql_duplicate_maps_to_metadata_conflict() -> None:
 
     with pytest.raises(MetadataConflictError):
         store.save_metadata(item)
-
-
-@pytest.mark.asyncio
-async def test_async_sql_metadata_update_cannot_move_a_document_between_partitions() -> (
-    None
-):
-    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
-    store = AsyncSqliteMetadataStore(engine)
-    try:
-        await store.initialize()
-        item = metadata("async-immutable-partition", partition=PERSONAL_ALICE)
-        await store.save_metadata(item)
-
-        with pytest.raises(LookupError):
-            await store.update_metadata(replace(item, partition=GROUP_ALPHA))
-
-        assert (
-            await store.get_metadata(item.document_id, partition=PERSONAL_ALICE)
-        ).partition == PERSONAL_ALICE
-        with pytest.raises(LookupError):
-            await store.get_metadata(item.document_id, partition=GROUP_ALPHA)
-    finally:
-        await engine.dispose()

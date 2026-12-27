@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import logging
 from collections.abc import Callable
@@ -9,11 +10,17 @@ from datetime import UTC, datetime
 from hashlib import sha256
 from time import perf_counter
 from typing import BinaryIO, cast
+from uuid import uuid4
 
+from dms._async import complete_on_cancel
 from dms.domain.interfaces import (
+    AsyncBinaryReader,
     AsyncMetadataStore,
     AsyncObjectStore,
+    AsyncPutObjectStreamRequest,
+    AsyncRecoverableUploadOperationStore,
     AsyncUploadOperationStore,
+    AsyncVersionMetadataStore,
     MetadataConflictError,
     MetadataStore,
     ObjectStore,
@@ -25,6 +32,9 @@ from dms.domain.models import (
     DocumentMetadata,
     DocumentPartition,
     DocumentStatus,
+    DocumentVersionSnapshot,
+    UploadAttempt,
+    UploadOperation,
     UploadOperationState,
 )
 from dms.sdk.contracts import (
@@ -32,9 +42,12 @@ from dms.sdk.contracts import (
     partition_operation_scope,
     partition_storage_prefix,
 )
+from dms.sdk.documents import _canonical_json, _validate_extra_metadata
 from dms.sdk.errors import (
+    ConfigurationError,
     ConsistencyError,
     DuplicateDocumentError,
+    IdempotencyConflictError,
     IdempotencyInProgressError,
     MetadataStoreError,
     PayloadTooLargeError,
@@ -43,10 +56,12 @@ from dms.sdk.errors import (
     ValidationError,
 )
 from dms.sdk.types import (
+    AsyncUploadDocumentStreamRequest,
     UploadDocumentRequest,
     UploadDocumentResult,
     UploadDocumentStreamRequest,
     UploadOperationResult,
+    UploadRecoveryResult,
     public_metadata,
 )
 
@@ -79,22 +94,89 @@ def build_upload_fingerprint(
     return sha256(serialized).hexdigest()
 
 
-class _HashingReader:
-    def __init__(self, stream: BinaryIO) -> None:
-        self._stream = stream
+class _UploadStreamProgress:
+    def __init__(self, expected_size: int) -> None:
+        self._expected_size = expected_size
         self.bytes_read = 0
+        self.reached_eof = False
         self._hash = sha256()
 
-    def read(self, size: int = -1) -> bytes:
-        chunk = self._stream.read(size)
-        if not isinstance(chunk, bytes):
-            raise ValidationError("stream.read() must return bytes")
+    def _read_size(self, size: int) -> int:
+        remaining = self._expected_size - self.bytes_read
+        return remaining if size < 0 else min(size, remaining)
+
+    def _track(self, value: object, size: int) -> bytes:
+        chunk = self._validate_chunk(value, size)
+        self.reached_eof = not chunk
         self.bytes_read += len(chunk)
         self._hash.update(chunk)
         return chunk
 
-    def hexdigest(self) -> str:
+    @staticmethod
+    def _validate_chunk(chunk: object, size: int) -> bytes:
+        if not isinstance(chunk, bytes):
+            raise ValidationError("stream.read() must return bytes")
+        if len(chunk) > size:
+            raise ValidationError("stream.read() returned more bytes than requested")
+        return chunk
+
+    def size_mismatch_error(self) -> ValidationError:
+        return ValidationError(
+            f"Stream size mismatch: declared {self._expected_size} bytes, "
+            f"read {self.bytes_read}"
+        )
+
+    def _verify_count(self) -> None:
+        if self.bytes_read != self._expected_size:
+            raise self.size_mismatch_error()
+
+    def _finish_checksum(self, extra: object) -> str:
+        if self._validate_chunk(extra, 1):
+            raise ValidationError(
+                f"Stream size mismatch: input exceeds the declared {self._expected_size} bytes"
+            )
         return self._hash.hexdigest()
+
+
+class _HashingReader(_UploadStreamProgress):
+    def __init__(self, stream: BinaryIO, expected_size: int) -> None:
+        super().__init__(expected_size)
+        self._stream = stream
+
+    def read(self, size: int = -1) -> bytes:
+        read_size = self._read_size(size)
+        if read_size == 0:
+            return b""
+        return self._track(self._stream.read(read_size), read_size)
+
+    def verified_checksum(self) -> str:
+        self._verify_count()
+        return self._finish_checksum(self._stream.read(1))
+
+
+class _AsyncHashingReader(_UploadStreamProgress):
+    def __init__(
+        self, stream: AsyncBinaryReader | BinaryIO, expected_size: int
+    ) -> None:
+        super().__init__(expected_size)
+        self._stream = stream
+
+    async def _read(self, size: int) -> object:
+        read = self._stream.read
+        if inspect.iscoroutinefunction(read):
+            return await read(size)
+        result = await asyncio.to_thread(read, size)
+        return await result if inspect.isawaitable(result) else result
+
+    async def read(self, size: int = -1, /) -> bytes:
+        read_size = self._read_size(size)
+        if read_size == 0:
+            return b""
+        return self._track(await self._read(read_size), read_size)
+
+    async def verified_checksum(self) -> str:
+        self._verify_count()
+        return self._finish_checksum(await self._read(1))
 
 
 class UploadService(_LoggingMixin):
@@ -249,7 +331,7 @@ class UploadService(_LoggingMixin):
             filename=request.filename,
             partition=partition,
         )
-        tracked = _HashingReader(request.stream)
+        tracked = _HashingReader(request.stream, request.size)
         stored_key: str | None = None
         try:
             stored_key = self._object_store.put_object_stream(
@@ -264,16 +346,14 @@ class UploadService(_LoggingMixin):
                     metadata=request.metadata,
                 )
             )
-            if tracked.bytes_read != request.size:
-                raise ValidationError(
-                    f"Stream size mismatch: declared {request.size} bytes, read {tracked.bytes_read}"
-                )
-            checksum = tracked.hexdigest()
-        except ValidationError:
+            checksum = tracked.verified_checksum()
+        except Exception as exc:
             if stored_key is not None:
                 self._delete_uploaded_best_effort(document_id, stored_key)
-            raise
-        except Exception as exc:
+            if isinstance(exc, ValidationError):
+                raise
+            if tracked.reached_eof:
+                raise tracked.size_mismatch_error() from exc
             raise StorageError(
                 f"Failed to store document content for {document_id}"
             ) from exc
@@ -372,7 +452,10 @@ class UploadService(_LoggingMixin):
             document_id=generated_id,
         )
         if not claim.claimed:
-            if claim.operation.state is UploadOperationState.PENDING:
+            if claim.operation.state in (
+                UploadOperationState.PENDING,
+                UploadOperationState.RECOVERING,
+            ):
                 raise IdempotencyInProgressError(
                     "Upload with this idempotency key is in progress"
                 )
@@ -464,11 +547,11 @@ class UploadService(_LoggingMixin):
 
     @classmethod
     def _validate_stream_upload_request(
-        cls, request: UploadDocumentStreamRequest
+        cls, request: UploadDocumentStreamRequest | AsyncUploadDocumentStreamRequest
     ) -> None:
-        if request.size <= 0:
+        if type(request.size) is not int or request.size <= 0:
             raise ValidationError("size must be positive")
-        if not hasattr(request.stream, "read"):
+        if not callable(getattr(request.stream, "read", None)):
             raise ValidationError("stream must be a readable binary file")
         cls._validate_upload_fields(request.filename, request.content_type)
 
@@ -532,7 +615,9 @@ class UploadService(_LoggingMixin):
         partition: DocumentPartition,
     ) -> str:
         prefix = partition_storage_prefix(partition)
-        return f"{prefix}{document_id}/{cls._sanitize_filename(filename)}"
+        # A competing upload may write before either metadata insert commits.
+        # Its rollback must only remove the object written by that attempt.
+        return f"{prefix}{document_id}/{uuid4().hex}/{cls._sanitize_filename(filename)}"
 
     @staticmethod
     def _sanitize_filename(filename: str) -> str:
@@ -559,6 +644,90 @@ class AsyncUploadService(_LoggingMixin):
         self._operation_store = operation_store
         self._get_internal_metadata = get_internal_metadata
 
+    async def upload_version(
+        self,
+        request: UploadDocumentRequest,
+        *,
+        current: DocumentMetadata,
+        store: AsyncVersionMetadataStore,
+    ) -> DocumentVersionSnapshot:
+        UploadService._validate_common_upload_fields(request)
+        UploadService._validate_upload_request(request)
+        self._validate_file_size(len(request.content))
+        document_id = current.document_id
+        checksum = sha256(request.content).hexdigest()
+        storage_key = UploadService._build_storage_key(
+            document_id=document_id,
+            filename=request.filename,
+            partition=current.partition,
+        )
+        try:
+            stored_key = await self._put_document_content(
+                request, document_id, storage_key, checksum
+            )
+        except Exception as exc:
+            await self._delete_uploaded_best_effort(
+                document_id, storage_key, if_present=True
+            )
+            raise StorageError(
+                f"Failed to store a new version for {document_id}"
+            ) from exc
+        replacement = replace(
+            current,
+            original_filename=request.filename,
+            content_type=request.content_type,
+            file_size=len(request.content),
+            storage_key=stored_key,
+            checksum=checksum,
+            updated_at=datetime.now(UTC),
+            extra_metadata=request.metadata
+            if request.metadata is not None
+            else current.extra_metadata,
+        )
+        try:
+            return await store.append_version(current, replacement)
+        except Exception as exc:
+            if not isinstance(exc, MetadataConflictError):
+                try:
+                    committed = await self._find_committed_version(
+                        store, document_id, stored_key, partition=current.partition
+                    )
+                except Exception as confirmation_error:
+                    self._log_exception(
+                        "document.version.commit_unconfirmed",
+                        confirmation_error,
+                        document_id=document_id,
+                        storage_key=stored_key,
+                    )
+                    raise ConsistencyError(
+                        f"Could not confirm the new version commit for {document_id}"
+                    ) from confirmation_error
+                if committed is not None:
+                    return committed
+            await self._delete_uploaded_best_effort(document_id, stored_key)
+            raise ConsistencyError(
+                f"Failed to commit the new version for {document_id}"
+            ) from exc
+
+    async def _put_document_content(
+        self,
+        request: UploadDocumentRequest,
+        document_id: str,
+        storage_key: str,
+        checksum: str,
+    ) -> str:
+        return await self._object_store.put_object(
+            PutObjectRequest(
+                document_id=document_id,
+                storage_key=storage_key,
+                content=request.content,
+                content_type=request.content_type,
+                filename=request.filename,
+                checksum=checksum,
+                metadata=request.metadata,
+            )
+        )
+
     async def upload_document(
         self,
         request: UploadDocumentRequest,
@@ -570,10 +739,8 @@ class AsyncUploadService(_LoggingMixin):
         UploadService._validate_upload_request(request)
         self._validate_file_size(len(request.content))
         checksum = sha256(request.content).hexdigest()
-        return await self._idempotent_upload(
-            request,
-            checksum,
-            partition=partition,
+        return await complete_on_cancel(
+            self._idempotent_upload(request, checksum, partition=partition)
         )
 
     async def _upload_document(
@@ -581,6 +748,7 @@ class AsyncUploadService(_LoggingMixin):
         request: UploadDocumentRequest,
         *,
         partition: DocumentPartition,
+        staged_key: str | None = None,
     ) -> UploadDocumentResult:
         started = perf_counter()
         document_id = request.document_id or await self._allocate_document_id()
@@ -592,22 +760,14 @@ class AsyncUploadService(_LoggingMixin):
             )
             raise DuplicateDocumentError(f"Document already exists: {document_id}")
         checksum = request.checksum or sha256(request.content).hexdigest()
-        storage_key = UploadService._build_storage_key(
+        storage_key = staged_key or UploadService._build_storage_key(
             document_id=document_id,
             filename=request.filename,
             partition=partition,
         )
         try:
-            stored_key = await self._object_store.put_object(
-                PutObjectRequest(
-                    document_id=document_id,
-                    storage_key=storage_key,
-                    content=request.content,
-                    content_type=request.content_type,
-                    filename=request.filename,
-                    checksum=checksum,
-                    metadata=request.metadata,
-                )
+            stored_key = await self._put_document_content(
+                request, document_id, storage_key, checksum
             )
         except Exception as exc:
             self._log_exception(
@@ -617,9 +777,17 @@ class AsyncUploadService(_LoggingMixin):
                 filename=request.filename,
                 duration_ms=(perf_counter() - started) * 1000,
             )
+            await self._delete_uploaded_best_effort(
+                document_id, storage_key, if_present=True
+            )
             raise StorageError(
                 f"Failed to store document content for {document_id}"
             ) from exc
+        if staged_key is not None and stored_key != staged_key:
+            await self._delete_uploaded_best_effort(document_id, stored_key)
+            raise ConsistencyError(
+                f"Object store did not retain the staged key for {document_id}"
+            )
         try:
             saved = await self._save_uploaded_metadata(
                 request,
@@ -630,20 +798,6 @@ class AsyncUploadService(_LoggingMixin):
                 partition=partition,
             )
         except Exception as exc:
-            try:
-                await self._object_store.delete_object(document_id, stored_key)
-            except Exception as cleanup_exc:
-                self._log_exception(
-                    "document.upload.rollback_failed",
-                    cleanup_exc,
-                    document_id=document_id,
-                    storage_key=stored_key,
-                    duration_ms=(perf_counter() - started) * 1000,
-                )
-                raise ConsistencyError(
-                    "Failed to persist metadata and failed to clean up content "
-                    f"for {document_id}"
-                ) from cleanup_exc
             self._log_exception(
                 "document.upload.metadata_error",
                 exc,
@@ -651,13 +805,7 @@ class AsyncUploadService(_LoggingMixin):
                 storage_key=stored_key,
                 duration_ms=(perf_counter() - started) * 1000,
             )
-            if isinstance(exc, MetadataConflictError):
-                raise DuplicateDocumentError(
-                    f"Document already exists: {document_id}"
-                ) from exc
-            raise ConsistencyError(
-                f"Failed to persist metadata for {document_id}; object storage was rolled back"
-            ) from exc
+            raise
         self._log_info(
             "document.upload.succeeded",
             document_id=document_id,
@@ -674,7 +822,7 @@ class AsyncUploadService(_LoggingMixin):
 
     async def upload_document_stream(
         self,
-        request: UploadDocumentStreamRequest,
+        request: UploadDocumentStreamRequest | AsyncUploadDocumentStreamRequest,
         *,
         partition: DocumentPartition,
     ) -> UploadDocumentResult:
@@ -682,35 +830,13 @@ class AsyncUploadService(_LoggingMixin):
         UploadService._validate_stream_upload_request(request)
         UploadService._validate_partition(partition)
         self._validate_file_size(request.size)
-        return await self._upload_stream_before_cancellation(
-            request,
-            partition=partition,
-        )
-
-    async def _upload_stream_before_cancellation(
-        self,
-        request: UploadDocumentStreamRequest,
-        *,
-        partition: DocumentPartition,
-    ) -> UploadDocumentResult:
-        completion = asyncio.create_task(
+        return await complete_on_cancel(
             self._upload_document_stream(request, partition=partition)
         )
-        try:
-            return await asyncio.shield(completion)
-        except asyncio.CancelledError as cancellation:
-            try:
-                await completion
-            except BaseException as completion_error:  # noqa: BLE001 - preserve cancellation
-                cancellation.add_note(
-                    "stream upload completed with an error while cancellation was "
-                    f"pending: {completion_error!r}"
-                )
-            raise
 
     async def _upload_document_stream(
         self,
-        request: UploadDocumentStreamRequest,
+        request: UploadDocumentStreamRequest | AsyncUploadDocumentStreamRequest,
         *,
         partition: DocumentPartition,
     ) -> UploadDocumentResult:
@@ -722,53 +848,41 @@ class AsyncUploadService(_LoggingMixin):
             filename=request.filename,
             partition=partition,
         )
-        tracked = _HashingReader(request.stream)
+        tracked = _AsyncHashingReader(request.stream, request.size)
         stored_key: str | None = None
         try:
             stored_key = await self._object_store.put_object_stream(
-                PutObjectStreamRequest(
+                AsyncPutObjectStreamRequest(
                     document_id=document_id,
                     storage_key=storage_key,
-                    stream=cast(BinaryIO, tracked),
+                    stream=tracked,
                     size=request.size,
-                    chunk_size=65536,
+                    chunk_size=_STREAM_CHUNK_SIZE,
                     content_type=request.content_type,
                     filename=request.filename,
                     metadata=request.metadata,
                 )
             )
-            if tracked.bytes_read != request.size:
-                raise ValidationError(
-                    f"Stream size mismatch: declared {request.size} bytes, "
-                    f"read {tracked.bytes_read}"
-                )
-            checksum = tracked.hexdigest()
-        except ValidationError:
-            if stored_key is not None:
-                await self._delete_uploaded_best_effort(document_id, stored_key)
-            raise
+            checksum = await tracked.verified_checksum()
         except Exception as exc:
+            await self._delete_uploaded_best_effort(
+                document_id, stored_key or storage_key, if_present=stored_key is None
+            )
+            if isinstance(exc, ValidationError):
+                raise
+            if tracked.reached_eof:
+                raise tracked.size_mismatch_error() from exc
             raise StorageError(
                 f"Failed to store document content for {document_id}"
             ) from exc
-        try:
-            saved = await self._save_uploaded_metadata(
-                request,
-                document_id,
-                stored_key,
-                request.size,
-                checksum,
-                partition=partition,
-            )
-        except Exception as exc:
-            await self._delete_uploaded_best_effort(document_id, stored_key)
-            if isinstance(exc, MetadataConflictError):
-                raise DuplicateDocumentError(
-                    f"Document already exists: {document_id}"
-                ) from exc
-            raise ConsistencyError(
-                f"Failed to persist metadata for {document_id}; object storage was rolled back"
-            ) from exc
+        saved = await self._save_uploaded_metadata(
+            request,
+            document_id,
+            stored_key,
+            request.size,
+            checksum,
+            partition=partition,
+        )
         return UploadDocumentResult(
             document_id=document_id,
             metadata=public_metadata(saved),
@@ -782,7 +896,18 @@ class AsyncUploadService(_LoggingMixin):
         idempotency_key: str,
         partition: DocumentPartition,
     ) -> UploadOperationResult:
-        if not scope.strip() or not idempotency_key.strip():
+        operation = await self._load_upload_operation(scope, idempotency_key, partition)
+        return self._project_operation(scope, operation)
+
+    async def _load_upload_operation(
+        self, scope: str, idempotency_key: str, partition: DocumentPartition
+    ) -> UploadOperation:
+        if (
+            not isinstance(scope, str)
+            or not scope.strip()
+            or not isinstance(idempotency_key, str)
+            or not idempotency_key.strip()
+        ):
             raise ValidationError("scope and idempotency_key must not be empty")
         UploadService._validate_partition(partition)
         if self._operation_store is None:
@@ -791,7 +916,7 @@ class AsyncUploadService(_LoggingMixin):
             )
         resolved_scope = partition_operation_scope(partition, scope)
         try:
-            operation = await self._operation_store.get(
+            return await self._operation_store.get(
                 scope=resolved_scope,
                 idempotency_key=idempotency_key,
             )
@@ -801,6 +926,11 @@ class AsyncUploadService(_LoggingMixin):
             ) from exc
         except Exception as exc:
             raise MetadataStoreError("Failed to load upload operation") from exc
+
+    @staticmethod
+    def _project_operation(
+        scope: str, operation: UploadOperation
+    ) -> UploadOperationResult:
         return UploadOperationResult(
             scope=scope,
             idempotency_key=operation.idempotency_key,
@@ -808,6 +938,121 @@ class AsyncUploadService(_LoggingMixin):
             state=operation.state,
             created_at=operation.created_at,
             updated_at=operation.updated_at,
+        )
+
+    async def reconcile_upload_operation(
+        self,
+        *,
+        scope: str,
+        idempotency_key: str,
+        partition: DocumentPartition,
+        dry_run: bool,
+        abandoned: bool,
+    ) -> UploadRecoveryResult:
+        store = self._operation_store
+        if not isinstance(store, AsyncRecoverableUploadOperationStore):
+            raise ConfigurationError(
+                "upload recovery requires a recoverable operation store"
+            )
+        operation = await self._load_upload_operation(scope, idempotency_key, partition)
+        attempt = await store.get_attempt(operation)
+        committed = await self._find_attempt_metadata(operation, attempt, partition)
+        object_exists = None
+        if attempt is not None:
+            try:
+                object_exists = await self._object_store.object_exists(
+                    operation.document_id, attempt.storage_key
+                )
+            except Exception as exc:
+                raise StorageError("Failed to inspect staged upload content") from exc
+        target = (
+            UploadOperationState.SUCCEEDED
+            if committed is not None and object_exists
+            else UploadOperationState.FAILED
+        )
+        if operation.state is UploadOperationState.SUCCEEDED and committed is None:
+            # A completed upload remains complete after an intentional document purge.
+            target = UploadOperationState.SUCCEEDED
+        needs_cleanup = committed is None and object_exists is True
+        needs_change = needs_cleanup or target != operation.state
+        requires_abandoned = operation.state is UploadOperationState.RECOVERING or (
+            operation.state is UploadOperationState.PENDING
+            and target is UploadOperationState.FAILED
+        )
+        if not dry_run and requires_abandoned and not abandoned:
+            raise IdempotencyInProgressError(
+                "Confirm that the interrupted upload worker has stopped before recovering its claim"
+            )
+        if not dry_run and needs_change:
+            if needs_cleanup:
+                operation = await store.transition(
+                    operation, state=UploadOperationState.RECOVERING
+                )
+                try:
+                    await self._object_store.delete_object(
+                        operation.document_id, attempt.storage_key
+                    )
+                except Exception as exc:
+                    await store.transition(operation, state=target)
+                    raise StorageError(
+                        "Failed to clean the staged upload content"
+                    ) from exc
+                object_exists = False
+            operation = await store.transition(operation, state=target)
+        return UploadRecoveryResult(
+            operation=self._project_operation(scope, operation),
+            target_state=target,
+            metadata_exists=committed is not None,
+            object_exists=object_exists,
+            applied=not dry_run and needs_change,
+            requires_abandoned=requires_abandoned,
+        )
+
+    async def _find_attempt_metadata(
+        self,
+        operation: UploadOperation,
+        attempt: UploadAttempt | None,
+        partition: DocumentPartition,
+    ) -> DocumentMetadata | None:
+        if attempt is None:
+            return None
+        return await self._find_committed_metadata(
+            operation.document_id, attempt.storage_key, partition=partition
+        )
+
+    async def _find_committed_metadata(
+        self, document_id: str, storage_key: str, *, partition: DocumentPartition
+    ) -> DocumentMetadata | None:
+        store = self._metadata_store
+        if isinstance(store, AsyncVersionMetadataStore):
+            version = await self._find_committed_version(
+                store, document_id, storage_key, partition=partition
+            )
+            return version.metadata if version is not None else None
+        try:
+            current = await store.get_metadata(document_id, partition=partition)
+        except LookupError:
+            return None
+        if current.storage_key == storage_key:
+            return current
+        return None
+
+    @staticmethod
+    async def _find_committed_version(
+        store: AsyncVersionMetadataStore,
+        document_id: str,
+        storage_key: str,
+        *,
+        partition: DocumentPartition,
+    ) -> DocumentVersionSnapshot | None:
+        try:
+            snapshots = await store.list_versions(document_id, partition=partition)
+        except LookupError:
+            return None
+        return min(
+            (item for item in snapshots if item.metadata.storage_key == storage_key),
+            key=lambda item: item.number,
+            default=None,
         )
 
     async def _idempotent_upload(
@@ -819,10 +1064,7 @@ class AsyncUploadService(_LoggingMixin):
     ) -> UploadDocumentResult:
         key = request.idempotency_key
         if key is None:
-            return await self._upload_without_idempotency(
-                request,
-                partition=partition,
-            )
+            return await self._upload_document(request, partition=partition)
         if not key.strip():
             raise ValidationError("idempotency_key must not be empty")
         if self._operation_store is None:
@@ -835,6 +1077,24 @@ class AsyncUploadService(_LoggingMixin):
                 "idempotency_scope is required when idempotency_key is used"
             )
         resolved_scope = partition_operation_scope(partition, scope)
+        store = self._operation_store
+        recoverable = isinstance(store, AsyncRecoverableUploadOperationStore)
+        if recoverable:
+            request = replace(
+                request,
+                metadata=_validate_extra_metadata(
+                    request.metadata if request.metadata is not None else {}
+                ),
+            )
+        details = (
+            sha256(
+                _canonical_json(
+                    [request.metadata, request.created_by, request.checksum]
+                ).encode()
+            ).hexdigest()
+            if recoverable
+            else ""
+        )
         fingerprint = build_upload_fingerprint(
             checksum=checksum,
             filename=request.filename,
@@ -844,100 +1104,192 @@ class AsyncUploadService(_LoggingMixin):
             partition=partition,
         )
         generated_id = request.document_id or await self._allocate_document_id()
-        claim = await self._operation_store.claim(
+        claim = await store.claim(
             scope=resolved_scope,
             idempotency_key=key,
             fingerprint=fingerprint,
             document_id=generated_id,
         )
+        operation = claim.operation
+        attempt = await store.get_attempt(operation) if recoverable else None
+        if attempt is not None and attempt.request_details != details:
+            if claim.claimed:
+                await self._mark_upload(operation, UploadOperationState.FAILED)
+            raise IdempotencyConflictError(
+                "Idempotency key was used with different upload metadata"
+            )
         if not claim.claimed:
-            if claim.operation.state is UploadOperationState.PENDING:
+            if operation.state in (
+                UploadOperationState.PENDING,
+                UploadOperationState.RECOVERING,
+            ):
                 raise IdempotencyInProgressError(
                     "Upload with this idempotency key is in progress"
                 )
-            metadata = await self._get_internal_metadata(
-                claim.operation.document_id,
-                partition=partition,
-            )
+            if attempt is None:
+                metadata = await self._get_internal_metadata(
+                    operation.document_id, partition=partition
+                )
+            else:
+                metadata = await self._find_attempt_metadata(
+                    operation, attempt, partition
+                )
+                if metadata is None:
+                    raise ConsistencyError(
+                        "The completed upload no longer has its original document"
+                    )
+                return self._replay_upload(request, metadata)
             return UploadDocumentResult(
                 document_id=metadata.document_id,
                 metadata=public_metadata(metadata),
                 created=False,
             )
-        completion = asyncio.create_task(
-            self._complete_idempotent_upload(
-                request=replace(request, document_id=claim.operation.document_id),
-                resolved_scope=resolved_scope,
-                idempotency_key=key,
-                partition=partition,
-            )
+        return await self._complete_idempotent_upload(
+            request=replace(request, document_id=operation.document_id),
+            operation=operation,
+            attempt=attempt,
+            details=details,
+            partition=partition,
         )
-        try:
-            return await asyncio.shield(completion)
-        except asyncio.CancelledError as cancellation:
-            try:
-                await completion
-            except (
-                Exception,  # noqa: BLE001 - preserve cancellation after completion
-                asyncio.CancelledError,
-            ) as completion_error:
-                cancellation.add_note(
-                    "idempotent upload completed with an error while cancellation "
-                    f"was pending: {completion_error!r}"
-                )
-            raise
-
-    async def _upload_without_idempotency(
-        self,
-        request: UploadDocumentRequest,
-        *,
-        partition: DocumentPartition,
-    ) -> UploadDocumentResult:
-        completion = asyncio.create_task(
-            self._upload_document(request, partition=partition)
-        )
-        try:
-            return await asyncio.shield(completion)
-        except asyncio.CancelledError as cancellation:
-            try:
-                await completion
-            except BaseException as completion_error:  # noqa: BLE001 - preserve cancellation
-                cancellation.add_note(
-                    "upload completed with an error while cancellation was pending: "
-                    f"{completion_error!r}"
-                )
-            raise
 
     async def _complete_idempotent_upload(
         self,
         *,
         request: UploadDocumentRequest,
-        resolved_scope: str,
-        idempotency_key: str,
+        operation: UploadOperation,
+        attempt: UploadAttempt | None,
+        details: str,
         partition: DocumentPartition,
     ) -> UploadDocumentResult:
+        store = self._operation_store
         try:
-            result = await self._upload_document(request, partition=partition)
-            await self._operation_store.mark_succeeded(
-                scope=resolved_scope,
-                idempotency_key=idempotency_key,
-            )
-            return result
-        except (Exception, asyncio.CancelledError):
-            try:
-                await self._operation_store.mark_failed(
-                    scope=resolved_scope,
-                    idempotency_key=idempotency_key,
+            if attempt is None and isinstance(
+                store, AsyncRecoverableUploadOperationStore
+            ):
+                attempt = await store.save_attempt(
+                    operation,
+                    UploadAttempt(
+                        storage_key=UploadService._build_storage_key(
+                            document_id=operation.document_id,
+                            filename=request.filename,
+                            partition=partition,
+                        ),
+                        request_details=details,
+                    ),
                 )
+            committed = await self._find_attempt_metadata(operation, attempt, partition)
+            if committed is None:
+                result = await self._upload_document(
+                    request,
+                    partition=partition,
+                    staged_key=attempt.storage_key if attempt is not None else None,
+                )
+            else:
+                result = await self._repair_committed_upload(request, committed)
+        except Exception, asyncio.CancelledError:
+            try:
+                await self._mark_upload(operation, UploadOperationState.FAILED)
             except Exception:
                 self._logger.exception(
                     "upload idempotency failure state could not be persisted"
                 )
             raise
+        try:
+            await self._mark_upload(operation, UploadOperationState.SUCCEEDED)
+        except Exception as exc:
+            raise MetadataStoreError(
+                "Document committed, but its upload status could not be confirmed"
+            ) from exc
+        return result
+
+    async def _mark_upload(
+        self, operation: UploadOperation, state: UploadOperationState
+    ) -> None:
+        store = self._operation_store
+        scope = operation.scope
+        key = operation.idempotency_key
+        if isinstance(store, AsyncRecoverableUploadOperationStore):
+            try:
+                await store.transition(operation, state=state)
+            except IdempotencyInProgressError:
+                current = await store.get(scope=scope, idempotency_key=key)
+                if (
+                    current.state is not state
+                    or current.document_id != operation.document_id
+                    or current.created_at != operation.created_at
+                ):
+                    raise
+        elif state is UploadOperationState.SUCCEEDED:
+            await store.mark_succeeded(scope=scope, idempotency_key=key)
+        else:
+            await store.mark_failed(scope=scope, idempotency_key=key)
+
+    async def _repair_committed_upload(
+        self, request: UploadDocumentRequest, metadata: DocumentMetadata
+    ) -> UploadDocumentResult:
+        document_id = metadata.document_id
+        try:
+            exists = await self._object_store.object_exists(
+                document_id, metadata.storage_key
+            )
+        except Exception as exc:
+            raise StorageError(
+                f"Failed to inspect uploaded content for {document_id}"
+            ) from exc
+        if not exists:
+            current = await self._get_internal_metadata(
+                document_id, partition=metadata.partition
+            )
+            store = self._metadata_store
+            if current.status in (DocumentStatus.DELETING, DocumentStatus.DELETED) or (
+                isinstance(store, AsyncVersionMetadataStore)
+                and await store.has_pending_purge(
+                    document_id, partition=metadata.partition
+                )
+            ):
+                raise ConsistencyError(
+                    "Cannot repair the body of a document undergoing deletion"
+                )
+            try:
+                restored_key = await self._put_document_content(
+                    request,
+                    document_id,
+                    metadata.storage_key,
+                    metadata.checksum or sha256(request.content).hexdigest(),
+                )
+            except Exception as exc:
+                raise StorageError(
+                    f"Failed to repair uploaded content for {document_id}"
+                ) from exc
+            if restored_key != metadata.storage_key:
+                await self._delete_uploaded_best_effort(document_id, restored_key)
+                raise ConsistencyError(
+                    f"Object store did not retain the committed key for {document_id}"
+                )
+        return self._replay_upload(request, metadata)
+
+    @staticmethod
+    def _replay_upload(
+        request: UploadDocumentRequest, metadata: DocumentMetadata
+    ) -> UploadDocumentResult:
+        original = replace(
+            metadata,
+            status=DocumentStatus.AVAILABLE,
+            updated_at=metadata.created_at,
+            deleted_at=None,
+            extra_metadata=request.metadata if request.metadata is not None else {},
+        )
+        return UploadDocumentResult(
+            document_id=original.document_id,
+            metadata=public_metadata(original),
+            created=False,
+        )
 
     async def _save_uploaded_metadata(
         self,
-        request: UploadDocumentRequest | UploadDocumentStreamRequest,
+        request: UploadDocumentRequest
+        | UploadDocumentStreamRequest
+        | AsyncUploadDocumentStreamRequest,
         document_id: str,
         storage_key: str,
         file_size: int,
@@ -946,22 +1298,48 @@ class AsyncUploadService(_LoggingMixin):
         partition: DocumentPartition,
     ) -> DocumentMetadata:
         now = datetime.now(UTC)
-        return await self._metadata_store.save_metadata(
-            DocumentMetadata(
-                document_id=document_id,
-                original_filename=request.filename,
-                content_type=request.content_type,
-                file_size=file_size,
-                storage_key=storage_key,
-                checksum=checksum,
-                status=DocumentStatus.AVAILABLE,
-                created_at=now,
-                updated_at=now,
-                created_by=request.created_by,
-                partition=partition,
-                extra_metadata=request.metadata if request.metadata is not None else {},
-            )
+        metadata = DocumentMetadata(
+            document_id=document_id,
+            original_filename=request.filename,
+            content_type=request.content_type,
+            file_size=file_size,
+            storage_key=storage_key,
+            checksum=checksum,
+            status=DocumentStatus.AVAILABLE,
+            created_at=now,
+            updated_at=now,
+            created_by=request.created_by,
+            partition=partition,
+            extra_metadata=request.metadata if request.metadata is not None else {},
         )
+        try:
+            return await self._metadata_store.save_metadata(metadata)
+        except MetadataConflictError as exc:
+            await self._delete_uploaded_best_effort(document_id, storage_key)
+            raise DuplicateDocumentError(
+                f"Document already exists: {document_id}"
+            ) from exc
+        except Exception as exc:
+            try:
+                committed = await self._find_committed_metadata(
+                    document_id, storage_key, partition=partition
+                )
+            except Exception as confirmation_error:
+                self._log_exception(
+                    "document.upload.commit_unconfirmed",
+                    confirmation_error,
+                    document_id=document_id,
+                    storage_key=storage_key,
+                )
+                raise ConsistencyError(
+                    f"Could not confirm the uploaded metadata commit for {document_id}"
+                ) from confirmation_error
+            if committed is not None:
+                return metadata
+            await self._delete_uploaded_best_effort(document_id, storage_key)
+            raise ConsistencyError(
+                f"Failed to persist metadata for {document_id}; object storage was rolled back"
+            ) from exc
 
     def _validate_file_size(self, size: int) -> None:
         if self._max_file_size is not None and size > self._max_file_size:
@@ -986,10 +1364,21 @@ class AsyncUploadService(_LoggingMixin):
         self,
         document_id: str,
         storage_key: str,
+        *,
+        if_present: bool = False,
     ) -> None:
         try:
-            await self._object_store.delete_object(document_id, storage_key)
+            if not if_present or await self._object_store.object_exists(
+                document_id, storage_key
+            ):
+                await self._object_store.delete_object(document_id, storage_key)
         except Exception as exc:
+            self._log_exception(
+                "document.upload.rollback_failed",
+                exc,
+                document_id=document_id,
+                storage_key=storage_key,
+            )
             raise ConsistencyError(
                 f"Failed to roll back object content for {document_id}"
             ) from exc

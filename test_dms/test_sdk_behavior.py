@@ -124,9 +124,10 @@ def test_upload_document_preserves_korean_filename_and_content(
     internal = sdk.get_internal_document_metadata(
         result.document_id, partition=DEFAULT_PARTITION
     )
-    assert internal.storage_key == (
-        f"{partition_storage_prefix(DEFAULT_PARTITION)}korean-title/{filename}"
+    assert internal.storage_key.startswith(
+        f"{partition_storage_prefix(DEFAULT_PARTITION)}korean-title/"
     )
+    assert internal.storage_key.endswith(f"/{filename}")
 
     downloaded = sdk.get_document_content(
         result.document_id, partition=DEFAULT_PARTITION
@@ -220,10 +221,10 @@ def test_upload_document_builds_storage_key_with_fixed_prefix_and_sanitized_file
     internal = sdk.get_internal_document_metadata(
         result.document_id, partition=DEFAULT_PARTITION
     )
-    assert internal.storage_key == (
-        f"{partition_storage_prefix(DEFAULT_PARTITION)}"
-        "doc-1/.-nested-quarterly-report.pdf"
+    assert internal.storage_key.startswith(
+        f"{partition_storage_prefix(DEFAULT_PARTITION)}doc-1/"
     )
+    assert internal.storage_key.endswith("/.-nested-quarterly-report.pdf")
     assert object_store.object_exists("doc-1", internal.storage_key) is True
 
 
@@ -260,12 +261,14 @@ def test_upload_document_allows_same_filename_for_different_document_ids(
     second_internal = sdk.get_internal_document_metadata(
         second.document_id, partition=DEFAULT_PARTITION
     )
-    assert first_internal.storage_key == (
-        f"{partition_storage_prefix(DEFAULT_PARTITION)}doc-1/shared.pdf"
+    assert first_internal.storage_key.startswith(
+        f"{partition_storage_prefix(DEFAULT_PARTITION)}doc-1/"
     )
-    assert second_internal.storage_key == (
-        f"{partition_storage_prefix(DEFAULT_PARTITION)}doc-2/shared.pdf"
+    assert second_internal.storage_key.startswith(
+        f"{partition_storage_prefix(DEFAULT_PARTITION)}doc-2/"
     )
+    assert first_internal.storage_key.endswith("/shared.pdf")
+    assert second_internal.storage_key.endswith("/shared.pdf")
     assert first_internal.storage_key != second_internal.storage_key
 
 
@@ -316,7 +319,7 @@ def test_upload_document_cleans_up_object_when_metadata_save_fails() -> None:
     )
 
 
-def test_delete_document_soft_delete_marks_metadata_and_removes_content(
+def test_delete_document_soft_delete_marks_metadata_and_preserves_content(
     stores: tuple[InMemoryMetadataStore, InMemoryObjectStore],
 ) -> None:
     metadata_store, object_store = stores
@@ -341,7 +344,7 @@ def test_delete_document_soft_delete_marks_metadata_and_removes_content(
     assert deleted.deleted is True
     assert deleted.hard_deleted is False
     assert deleted.status == DocumentStatus.DELETED
-    assert object_store.object_exists("doc-1", storage_key) is False
+    assert object_store.get_object("doc-1", storage_key).content == b"payload"
     assert (
         metadata_store.get_metadata("doc-1", partition=DEFAULT_PARTITION).status
         == DocumentStatus.DELETED
@@ -375,7 +378,7 @@ def test_delete_document_hard_delete_removes_metadata(
         metadata_store.get_metadata("doc-1", partition=DEFAULT_PARTITION)
 
 
-def test_delete_document_soft_delete_failure_leaves_deleting_status() -> None:
+def test_delete_document_soft_delete_failure_preserves_document() -> None:
     metadata_store = FailingMarkDeletedStore()
     object_store = InMemoryObjectStore()
     sdk = DefaultDocumentManagementSDK(
@@ -391,13 +394,12 @@ def test_delete_document_soft_delete_failure_leaves_deleting_status() -> None:
         partition=DEFAULT_PARTITION,
     )
 
-    with pytest.raises(ConsistencyError):
+    with pytest.raises(MetadataStoreError):
         sdk.delete_document("doc-1", partition=DEFAULT_PARTITION)
 
-    assert (
-        metadata_store.get_metadata("doc-1", partition=DEFAULT_PARTITION).status
-        == DocumentStatus.DELETING
-    )
+    metadata = metadata_store.get_metadata("doc-1", partition=DEFAULT_PARTITION)
+    assert metadata.status is DocumentStatus.AVAILABLE
+    assert object_store.get_object("doc-1", metadata.storage_key).content == b"payload"
 
 
 def test_delete_document_hard_delete_failure_leaves_deleting_status() -> None:
@@ -442,7 +444,7 @@ def test_delete_document_storage_failure_marks_metadata_failed() -> None:
     )
 
     with pytest.raises(StorageError):
-        sdk.delete_document("doc-1", partition=DEFAULT_PARTITION)
+        sdk.delete_document("doc-1", hard_delete=True, partition=DEFAULT_PARTITION)
 
     failed_metadata = metadata_store.get_metadata("doc-1", partition=DEFAULT_PARTITION)
     assert failed_metadata.status == DocumentStatus.FAILED
@@ -595,8 +597,11 @@ def test_sdk_emits_structured_log_for_successful_upload(
         if getattr(record, "dms_event", None) == "document.upload.succeeded"
     )
     assert record.dms_document_id == "doc-log-1"
-    assert record.dms_storage_key == (
-        f"{partition_storage_prefix(DEFAULT_PARTITION)}doc-log-1/log.txt"
+    assert (
+        record.dms_storage_key
+        == sdk.get_internal_document_metadata(
+            "doc-log-1", partition=DEFAULT_PARTITION
+        ).storage_key
     )
     assert record.dms_file_size == 7
 
@@ -631,7 +636,8 @@ def test_sdk_emits_structured_log_for_metadata_failure(
         if getattr(record, "dms_event", None) == "document.upload.metadata_error"
     )
     assert record.dms_document_id == "doc-log-fail"
-    assert record.dms_storage_key == (
-        f"{partition_storage_prefix(DEFAULT_PARTITION)}doc-log-fail/broken.txt"
+    assert record.dms_storage_key.startswith(
+        f"{partition_storage_prefix(DEFAULT_PARTITION)}doc-log-fail/"
     )
+    assert record.dms_storage_key.endswith("/broken.txt")
     assert record.dms_error_type == "RuntimeError"

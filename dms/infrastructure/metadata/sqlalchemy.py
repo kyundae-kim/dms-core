@@ -8,12 +8,15 @@ from sqlalchemy import (
     JSON,
     CheckConstraint,
     DateTime,
+    ForeignKey,
     Index,
     Integer,
     String,
     and_,
+    delete,
     or_,
     select,
+    update,
 )
 from sqlalchemy.engine import Engine
 from sqlalchemy.exc import IntegrityError
@@ -33,7 +36,12 @@ class SqlAlchemyMetadataStore:
         self, engine: Engine, *, table_name: str = "document_metadata"
     ) -> None:
         self._engine = engine
-        self._record_type, self._id_record_type = _build_record_types(table_name)
+        (
+            self._record_type,
+            self._id_record_type,
+            self._version_record_type,
+            self._purge_record_type,
+        ) = _build_record_types(table_name)
         self._session_factory = sessionmaker(bind=self._engine, expire_on_commit=False)
         with self._engine.begin() as connection:
             self._record_type.metadata.create_all(connection)
@@ -192,41 +200,51 @@ class SqlAlchemyMetadataStore:
             deleted_at=datetime.now(UTC),
             updated_at=datetime.now(UTC),
         )
-        self.update_metadata(deleted)
+        with self._session_factory.begin() as session:
+            statement = self._conditional_update(metadata).values(
+                status=deleted.status.value,
+                deleted_at=deleted.deleted_at,
+                updated_at=deleted.updated_at,
+            )
+            if not session.execute(statement).rowcount:
+                raise MetadataConflictError(document_id)
         return deleted
 
     def hard_delete(self, document_id: str, *, partition: DocumentPartition) -> None:
         with self._session_factory.begin() as session:
-            record = session.scalar(
-                select(self._record_type).where(
-                    self._record_type.document_id == document_id,
-                    self._record_type.partition_type == partition.kind.value,
-                    self._record_type.partition_id == partition.partition_id,
-                )
+            versions, purges, documents = self._delete_statements(
+                *self._document_filters(document_id, partition)
             )
-            if record is None:
+            session.execute(versions)
+            session.execute(purges)
+            if not session.execute(documents).rowcount:
                 raise LookupError(document_id)
-            session.delete(record)
 
     def clear_all(self) -> int:
-        with self._session_factory.begin() as session:
-            statement = select(self._record_type)
-            records = session.scalars(statement).all()
-            for record in records:
-                session.delete(record)
-        return len(records)
+        return self._clear_metadata()
 
     def clear_partition(self, *, partition: DocumentPartition) -> int:
+        return self._clear_metadata(*self._partition_filters(partition))
+
+    def _clear_metadata(self, *filters: Any) -> int:
+        versions, purges, documents = self._delete_statements(*filters)
         with self._session_factory.begin() as session:
-            records = session.scalars(
-                select(self._record_type).where(
-                    self._record_type.partition_type == partition.kind.value,
-                    self._record_type.partition_id == partition.partition_id,
+            archived = session.execute(versions).rowcount
+            session.execute(purges)
+            current = session.execute(documents).rowcount
+        return archived + current
+
+    def list_storage_keys(
+        self, document_id: str, *, partition: DocumentPartition
+    ) -> list[str]:
+        with self._session_factory() as session:
+            keys = session.execute(
+                self._version_statement(document_id, partition).with_only_columns(
+                    self._record_type.storage_key,
+                    self._version_record_type.storage_key,
                 )
             ).all()
-            for record in records:
-                session.delete(record)
-        return len(records)
+        return list(dict.fromkeys(key for pair in keys for key in pair if key))
 
     def exists(self, document_id: str) -> bool:
         with self._session_factory() as session:
@@ -256,23 +274,71 @@ class SqlAlchemyMetadataStore:
             )
         return statement
 
-    def _from_domain(self, metadata: DocumentMetadata) -> Any:
-        return self._record_type(
-            document_id=metadata.document_id,
-            original_filename=metadata.original_filename,
-            content_type=metadata.content_type,
-            file_size=metadata.file_size,
-            storage_key=metadata.storage_key,
-            status=metadata.status.value,
-            created_at=metadata.created_at,
-            updated_at=metadata.updated_at,
-            checksum=metadata.checksum,
-            deleted_at=metadata.deleted_at,
-            created_by=metadata.created_by,
-            partition_type=metadata.partition.kind.value,
-            partition_id=metadata.partition.partition_id,
-            extra_metadata=metadata.extra_metadata,
+    def _partition_filters(self, partition: DocumentPartition) -> tuple[Any, Any]:
+        return (
+            self._record_type.partition_type == partition.kind.value,
+            self._record_type.partition_id == partition.partition_id,
         )
+
+    def _document_filters(
+        self, document_id: str, partition: DocumentPartition
+    ) -> tuple[Any, ...]:
+        return (
+            self._record_type.document_id == document_id,
+            *self._partition_filters(partition),
+        )
+
+    def _delete_statements(self, *filters: Any) -> tuple[Any, Any, Any]:
+        document_ids = select(self._record_type.document_id).where(*filters)
+        return (
+            delete(self._version_record_type).where(
+                self._version_record_type.document_id.in_(document_ids)
+            ),
+            delete(self._purge_record_type).where(
+                self._purge_record_type.document_id.in_(document_ids)
+            ),
+            delete(self._record_type).where(*filters),
+        )
+
+    def _conditional_update(self, expected: DocumentMetadata) -> Any:
+        return update(self._record_type).where(
+            *self._document_filters(expected.document_id, expected.partition),
+            self._record_type.updated_at == expected.updated_at,
+            self._record_type.storage_key == expected.storage_key,
+            self._record_type.status == expected.status.value,
+        )
+
+    def _version_statement(self, document_id: str, partition: DocumentPartition) -> Any:
+        return (
+            select(self._record_type, self._version_record_type)
+            .outerjoin(
+                self._version_record_type,
+                self._version_record_type.document_id == self._record_type.document_id,
+            )
+            .where(*self._document_filters(document_id, partition))
+        )
+
+    def _from_domain(self, metadata: DocumentMetadata) -> Any:
+        return self._record_type(**self._metadata_values(metadata))
+
+    @staticmethod
+    def _metadata_values(metadata: DocumentMetadata) -> dict[str, Any]:
+        return {
+            "document_id": metadata.document_id,
+            "original_filename": metadata.original_filename,
+            "content_type": metadata.content_type,
+            "file_size": metadata.file_size,
+            "storage_key": metadata.storage_key,
+            "status": metadata.status.value,
+            "created_at": metadata.created_at,
+            "updated_at": metadata.updated_at,
+            "checksum": metadata.checksum,
+            "deleted_at": metadata.deleted_at,
+            "created_by": metadata.created_by,
+            "partition_type": metadata.partition.kind.value,
+            "partition_id": metadata.partition.partition_id,
+            "extra_metadata": metadata.extra_metadata,
+        }
 
     @staticmethod
     def _to_domain(record: Any) -> DocumentMetadata:
@@ -306,11 +372,32 @@ def _as_utc(value: datetime) -> datetime:
     return value.astimezone(UTC)
 
 
-def _build_record_types(table_name: str) -> tuple[Any, Any]:
+def _build_record_types(table_name: str) -> tuple[Any, Any, Any, Any]:
     class _StoreOrmBase(DeclarativeBase):
         pass
 
-    class DocumentMetadataRecord(_StoreOrmBase):
+    class _SnapshotFields:
+        original_filename: Mapped[str] = mapped_column(String(1024), nullable=False)
+        content_type: Mapped[str] = mapped_column(String(255), nullable=False)
+        file_size: Mapped[int] = mapped_column(Integer, nullable=False)
+        storage_key: Mapped[str] = mapped_column(String(2048), nullable=False)
+        status: Mapped[str] = mapped_column(String(32), nullable=False)
+        created_at: Mapped[datetime] = mapped_column(
+            DateTime(timezone=True), nullable=False
+        )
+        updated_at: Mapped[datetime] = mapped_column(
+            DateTime(timezone=True), nullable=False
+        )
+        checksum: Mapped[str | None] = mapped_column(String(128), nullable=True)
+        deleted_at: Mapped[datetime | None] = mapped_column(
+            DateTime(timezone=True), nullable=True
+        )
+        created_by: Mapped[str | None] = mapped_column(String(255), nullable=True)
+        partition_type: Mapped[str] = mapped_column(String(32), nullable=False)
+        partition_id: Mapped[str] = mapped_column(String(255), nullable=False)
+        extra_metadata: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False)
+
+    class DocumentMetadataRecord(_SnapshotFields, _StoreOrmBase):
         __tablename__ = table_name
         __table_args__ = (
             CheckConstraint(
@@ -338,29 +425,32 @@ def _build_record_types(table_name: str) -> tuple[Any, Any]:
         )
 
         document_id: Mapped[str] = mapped_column(String(255), primary_key=True)
-        original_filename: Mapped[str] = mapped_column(String(1024), nullable=False)
-        content_type: Mapped[str] = mapped_column(String(255), nullable=False)
-        file_size: Mapped[int] = mapped_column(Integer, nullable=False)
-        storage_key: Mapped[str] = mapped_column(String(2048), nullable=False)
-        status: Mapped[str] = mapped_column(String(32), nullable=False)
-        created_at: Mapped[datetime] = mapped_column(
-            DateTime(timezone=True), nullable=False
+
+    class DocumentVersionRecord(_SnapshotFields, _StoreOrmBase):
+        __tablename__ = f"{table_name}_versions"
+
+        document_id: Mapped[str] = mapped_column(
+            ForeignKey(f"{table_name}.document_id", ondelete="CASCADE"),
+            primary_key=True,
         )
-        updated_at: Mapped[datetime] = mapped_column(
-            DateTime(timezone=True), nullable=False
+        number: Mapped[int] = mapped_column(Integer, primary_key=True)
+
+    class DocumentPurgeRecord(_StoreOrmBase):
+        __tablename__ = f"{table_name}_purges"
+
+        document_id: Mapped[str] = mapped_column(
+            ForeignKey(f"{table_name}.document_id", ondelete="CASCADE"),
+            primary_key=True,
         )
-        checksum: Mapped[str | None] = mapped_column(String(128), nullable=True)
-        deleted_at: Mapped[datetime | None] = mapped_column(
-            DateTime(timezone=True), nullable=True
-        )
-        created_by: Mapped[str | None] = mapped_column(String(255), nullable=True)
-        partition_type: Mapped[str] = mapped_column(String(32), nullable=False)
-        partition_id: Mapped[str] = mapped_column(String(255), nullable=False)
-        extra_metadata: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False)
 
     class DocumentIdSequenceRecord(_StoreOrmBase):
         __tablename__ = f"{table_name}_id_sequence"
 
         id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
 
-    return DocumentMetadataRecord, DocumentIdSequenceRecord
+    return (
+        DocumentMetadataRecord,
+        DocumentIdSequenceRecord,
+        DocumentVersionRecord,
+        DocumentPurgeRecord,
+    )

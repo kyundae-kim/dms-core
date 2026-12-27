@@ -1,10 +1,14 @@
 from __future__ import annotations
 
+from inspect import isasyncgenfunction, iscoroutinefunction
+
 import pytest
 
+import dms
 from dms import (
     DefaultDocumentManagementSDK,
     DocumentDeletedError,
+    DocumentManagementSDKFactory,
     PublicDocumentMetadata,
     UploadDocumentRequest,
 )
@@ -19,6 +23,28 @@ def _sdk():
     return DefaultDocumentManagementSDK(
         metadata_store=CursorMemoryStore(),
         object_store=StreamMemoryObjectStore(),
+    )
+
+
+def test_public_sdk_exposes_native_async_operations() -> None:
+    async_exports = {
+        "AsyncDocumentManagementSDK",
+        "AsyncDocumentManagementSDKFactory",
+        "AsyncDocumentAccessPolicy",
+        "AsyncDocumentContentStream",
+        "AsyncUploadDocumentStreamRequest",
+    }
+    assert async_exports <= set(dms.__all__)
+    assert iscoroutinefunction(dms.AsyncDocumentManagementSDKFactory.create)
+    assert iscoroutinefunction(dms.AsyncDocumentManagementSDK.upload_document_stream)
+    assert iscoroutinefunction(
+        dms.AsyncDocumentManagementSDK.get_document_content_stream
+    )
+    assert isasyncgenfunction(dms.AsyncDocumentManagementSDK.iter_documents)
+    assert isasyncgenfunction(dms.AsyncDocumentManagementSDK.iter_recovery_candidates)
+    assert not hasattr(DocumentManagementSDKFactory, "create_async")
+    assert not hasattr(
+        DefaultDocumentManagementSDK, "get_document_content_async_stream"
     )
 
 

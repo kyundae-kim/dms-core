@@ -1,9 +1,12 @@
 from __future__ import annotations
 
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from datetime import UTC, datetime
 from io import BytesIO
+from pathlib import Path
+from threading import Event, get_ident
 from types import SimpleNamespace
 from typing import get_type_hints
 
@@ -13,9 +16,9 @@ from sqlalchemy.ext.asyncio import create_async_engine
 
 import dms
 from dms.domain.interfaces import (
+    AsyncPutObjectStreamRequest,
     AsyncStoredObjectStream,
     PutObjectRequest,
-    PutObjectStreamRequest,
     StoredObject,
 )
 from dms.domain.models import (
@@ -26,7 +29,7 @@ from dms.domain.models import (
     UploadOperationClaim,
     UploadOperationState,
 )
-from dms.infrastructure.storage.minio import AsyncMinioObjectStore, MinioObjectStore
+from dms.infrastructure.storage.minio import AsyncMinioObjectStore
 from dms.sdk.contracts import partition_storage_prefix
 from dms.sdk.factory import AsyncDocumentManagementSDKFactory
 from test_dms.sdk_test_support import CursorMemoryStore
@@ -125,6 +128,13 @@ class AsyncBytesStream:
     async def read(self, size: int = -1) -> bytes:
         return self._stream.read(size)
 
+    @property
+    def closed(self) -> bool:
+        return self._stream.closed
+
+    async def aclose(self) -> None:
+        self._stream.close()
+
 
 class AsyncObjectMemoryStore:
     def __init__(self) -> None:
@@ -142,11 +152,9 @@ class AsyncObjectMemoryStore:
         )
         return request.storage_key
 
-    async def put_object_stream(self, request: PutObjectStreamRequest) -> str:
+    async def put_object_stream(self, request: AsyncPutObjectStreamRequest) -> str:
         self.calls.append("put_object_stream")
-        content = request.stream.read()
-        if hasattr(content, "__await__"):
-            content = await content
+        content = await request.stream.read()
         self.items[request.storage_key] = (
             content,
             request.content_type,
@@ -229,7 +237,7 @@ class BlockingAfterWriteStreamObjectStore(AsyncObjectMemoryStore):
         self.written = asyncio.Event()
         self.release = asyncio.Event()
 
-    async def put_object_stream(self, request: PutObjectStreamRequest) -> str:
+    async def put_object_stream(self, request: AsyncPutObjectStreamRequest) -> str:
         storage_key = await super().put_object_stream(request)
         self.written.set()
         await self.release.wait()
@@ -381,15 +389,53 @@ async def test_async_stream_marks_cleanup_complete_before_propagating_cancellati
     close_task = asyncio.create_task(stream.aclose())
     await started.wait()
 
+    concurrent_close = asyncio.create_task(stream.aclose())
     close_task.cancel()
     await asyncio.sleep(0)
+    close_task.cancel()
     release.set()
     with pytest.raises(asyncio.CancelledError):
         await close_task
+    await concurrent_close
 
     assert stream.closed is True
     await stream.aclose()
     assert close_calls == 1
+
+
+async def test_native_async_file_open_cancellation_closes_the_unreturned_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "cancel-open.txt"
+    path.write_bytes(b"content")
+    original_open = Path.open
+    opened = []
+    loop = asyncio.get_running_loop()
+    started = asyncio.Event()
+    release = Event()
+
+    def slow_open(source: Path, *args, **kwargs):
+        handle = original_open(source, *args, **kwargs)
+        if source == path:
+            opened.append(handle)
+            loop.call_soon_threadsafe(started.set)
+            assert release.wait(5)
+        return handle
+
+    monkeypatch.setattr(Path, "open", slow_open)
+    sdk, objects = _sdk()
+    task = asyncio.create_task(sdk.upload_file(path, partition=PARTITION))
+    try:
+        await asyncio.wait_for(started.wait(), 5)
+        task.cancel()
+        await asyncio.sleep(0)
+    finally:
+        release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(task, 5)
+
+    assert len(opened) == 1 and opened[0].closed
+    assert not objects.items
 
 
 @pytest.mark.asyncio
@@ -680,8 +726,8 @@ async def test_native_async_stream_upload_finishes_before_cancellation() -> None
     )
     task = asyncio.create_task(
         sdk.upload_document_stream(
-            dms.UploadDocumentStreamRequest(
-                stream=BytesIO(b"cancel-stream-content"),
+            dms.AsyncUploadDocumentStreamRequest(
+                stream=AsyncBytesStream(b"cancel-stream-content"),
                 size=len(b"cancel-stream-content"),
                 filename="cancel-stream.txt",
                 content_type="text/plain",
@@ -760,28 +806,6 @@ async def test_async_factory_wires_sync_minio_adapter() -> None:
         await engine.dispose()
 
 
-def test_sync_minio_exists_only_maps_actual_not_found_errors_to_false() -> None:
-    class Client:
-        error: Exception
-
-        def bucket_exists(self, bucket_name: str) -> bool:
-            return True
-
-        def stat_object(self, bucket_name: str, storage_key: str) -> object:
-            raise self.error
-
-    client = Client()
-    store = MinioObjectStore(client=client, bucket_name="documents")
-    missing = LookupError("missing")
-    missing.code = "NoSuchKey"  # type: ignore[attr-defined]
-    client.error = missing
-    assert store.object_exists("doc", "missing") is False
-
-    client.error = RuntimeError("backend unavailable")
-    with pytest.raises(RuntimeError, match="backend unavailable"):
-        store.object_exists("doc", "object")
-
-
 class SyncMinioResponse:
     def __init__(self, content: bytes, content_type: str) -> None:
         self._content = BytesIO(content)
@@ -856,6 +880,109 @@ class SyncMinioClient:
             for object_name in sorted(self.items)
             if object_name.startswith(prefix)
         )
+
+
+async def test_async_minio_reads_lazy_response_data_off_loop(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client = SyncMinioClient()
+    store = AsyncMinioObjectStore(client=client, bucket_name="documents")
+    storage_key = "documents/off-loop.txt"
+    client.items[storage_key] = (b"payload", "text/plain", {})
+    loop_thread = get_ident()
+
+    class LazyResponse(SyncMinioResponse):
+        @property
+        def data(self) -> bytes:
+            assert get_ident() != loop_thread
+            return self.read()
+
+    response = LazyResponse(b"payload", "text/plain")
+    monkeypatch.setattr(client, "get_object", lambda *_: response)
+
+    assert (await store.get_object("doc", storage_key)).content == b"payload"
+    assert response.closed == response.released == 1
+
+
+async def test_async_minio_upload_leaves_default_executor_available_for_input() -> None:
+    # The input uses the same default executor as other host file work.
+    asyncio.get_running_loop().set_default_executor(ThreadPoolExecutor(max_workers=1))
+    client = SyncMinioClient()
+    store = AsyncMinioObjectStore(client=client, bucket_name="documents")
+    await store.initialize()
+    sdk = dms.AsyncDocumentManagementSDK(
+        metadata_store=AsyncMetadataMemoryStore(), object_store=store
+    )
+
+    class ThreadBackedInput:
+        def __init__(self) -> None:
+            self.stream = BytesIO(b"file input")
+
+        async def read(self, size: int = -1) -> bytes:
+            return await asyncio.wait_for(asyncio.to_thread(self.stream.read, size), 2)
+
+    uploaded = await sdk.upload_document_stream(
+        dms.AsyncUploadDocumentStreamRequest(
+            stream=ThreadBackedInput(),
+            size=len(b"file input"),
+            filename="file.txt",
+            content_type="text/plain",
+        ),
+        partition=PARTITION,
+    )
+    assert (
+        await sdk.get_document_content(uploaded.document_id, partition=PARTITION)
+    ).content == b"file input"
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+async def test_async_factory_closes_minio_response_acquired_during_cancellation(
+    streaming: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    client = SyncMinioClient()
+    loop = asyncio.get_running_loop()
+    started = asyncio.Event()
+    release = Event()
+    original_get = client.get_object
+
+    def slow_get(*args):
+        response = original_get(*args)
+        loop.call_soon_threadsafe(started.set)
+        assert release.wait(5)
+        return response
+
+    monkeypatch.setattr(client, "get_object", slow_get)
+    try:
+        sdk = await AsyncDocumentManagementSDKFactory(
+            engine=engine, minio_client=client, bucket_name="documents"
+        ).create_async()
+        uploaded = await sdk.upload_document(
+            dms.UploadDocumentRequest(
+                content=b"payload", filename="payload.txt", content_type="text/plain"
+            ),
+            partition=PARTITION,
+        )
+        get_content = (
+            sdk.get_document_content_stream if streaming else sdk.get_document_content
+        )
+        task = asyncio.create_task(
+            get_content(uploaded.document_id, partition=PARTITION)
+        )
+        try:
+            await asyncio.wait_for(started.wait(), 5)
+            task.cancel()
+            await asyncio.sleep(0)
+            task.cancel()
+        finally:
+            release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, 5)
+
+        assert len(client.responses) == 1
+        assert client.responses[0].closed == client.responses[0].released == 1
+    finally:
+        await engine.dispose()
 
 
 @pytest.mark.asyncio

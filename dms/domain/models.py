@@ -18,6 +18,7 @@ class UploadOperationState(StrEnum):
     PENDING = "pending"
     SUCCEEDED = "succeeded"
     FAILED = "failed"
+    RECOVERING = "recovering"
 
 
 class PartitionKind(StrEnum):
@@ -70,6 +71,12 @@ class UploadOperationClaim:
     claimed: bool
 
 
+@dataclass(frozen=True, slots=True, kw_only=True)
+class UploadAttempt:
+    storage_key: str
+    request_details: str
+
+
 @dataclass(slots=True, kw_only=True)
 class DocumentMetadata:
     document_id: str
@@ -85,6 +92,12 @@ class DocumentMetadata:
     deleted_at: datetime | None = None
     created_by: str | None = None
     extra_metadata: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class DocumentVersionSnapshot:
+    number: int
+    metadata: DocumentMetadata
 
 
 @dataclass(slots=True, kw_only=True)

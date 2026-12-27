@@ -1,7 +1,5 @@
 from __future__ import annotations
 
-from io import BytesIO
-
 import pytest
 
 import dms
@@ -60,15 +58,3 @@ def test_partition_reset_removes_only_the_selected_partition() -> None:
     assert [item.document_id for item in sdk.list_documents(partition=GROUP).items] == [
         "group"
     ]
-
-
-@pytest.mark.asyncio
-async def test_async_partition_routing_matches_sync() -> None:
-    sdk = dms.AsyncDocumentManagementSDK(_sdk())
-    uploaded = await sdk.upload_document(_request("async-personal"), partition=PERSONAL)
-
-    assert [
-        item.document_id async for item in sdk.iter_documents(partition=PERSONAL)
-    ] == [uploaded.document_id]
-    with pytest.raises(dms.DocumentNotFoundError):
-        await sdk.copy_document_to(uploaded.document_id, BytesIO(), partition=GROUP)

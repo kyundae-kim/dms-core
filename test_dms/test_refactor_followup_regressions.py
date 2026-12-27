@@ -15,7 +15,6 @@ from dms import (
     UploadDocumentRequest,
     ValidationError,
 )
-from dms.sdk.async_sdk import AsyncDocumentManagementSDK
 from test_dms.sdk_test_support import (
     DEFAULT_PARTITION,
     CursorMemoryStore,
@@ -111,33 +110,3 @@ def test_upload_file_maps_local_file_errors_to_storage_error(tmp_path) -> None:
             tmp_path / "does-not-exist.bin",
             partition=DEFAULT_PARTITION,
         )
-
-
-@pytest.mark.asyncio
-async def test_async_sdk_preserves_streaming_and_recovery_surface(tmp_path) -> None:
-    sdk = DefaultDocumentManagementSDK(
-        metadata_store=CursorMemoryStore(),
-        object_store=StreamMemoryObjectStore(),
-    )
-    path = tmp_path / "async-scoped.txt"
-    path.write_bytes(b"async scoped")
-    sdk.upload_file(
-        path,
-        document_id="async-scoped",
-        partition=DEFAULT_PARTITION,
-    )
-
-    async_sdk = AsyncDocumentManagementSDK(sdk)
-
-    stream = await async_sdk.get_document_content_stream(
-        "async-scoped",
-        chunk_size=4,
-        partition=DEFAULT_PARTITION,
-    )
-    assert b"".join([chunk async for chunk in stream.iter_chunks()]) == b"async scoped"
-    assert (
-        await async_sdk.inspect_document(
-            "async-scoped",
-            partition=DEFAULT_PARTITION,
-        )
-    ).document_id == "async-scoped"

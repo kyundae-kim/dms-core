@@ -23,8 +23,7 @@ def _sdk():
     )
 
 
-@pytest.mark.asyncio
-async def test_async_download_stream_closes_on_context_exit_and_exhaustion() -> None:
+def test_download_stream_closes_on_context_exit_and_exhaustion() -> None:
     sdk = _sdk()
     result = sdk.upload_document(
         UploadDocumentRequest(
@@ -35,18 +34,17 @@ async def test_async_download_stream_closes_on_context_exit_and_exhaustion() -> 
         partition=DEFAULT_PARTITION,
     )
 
-    async with await sdk.get_document_content_async_stream(
+    with sdk.get_document_content_stream(
         result.document_id, chunk_size=2, partition=DEFAULT_PARTITION
     ) as content:
-        chunks = [chunk async for chunk in content.iter_chunks()]
-    assert b"".join(chunks) == b"hello"
-    assert content.closed is True
+        assert next(content.iter_chunks()) == b"he"
+    assert content.stream.closed
 
-    unscoped = await sdk.get_document_content_async_stream(
+    unscoped = sdk.get_document_content_stream(
         result.document_id, chunk_size=2, partition=DEFAULT_PARTITION
     )
-    assert b"".join([chunk async for chunk in unscoped.iter_chunks()]) == b"hello"
-    assert unscoped.closed is True
+    assert b"".join(unscoped.iter_chunks_closing()) == b"hello"
+    assert unscoped.stream.closed
 
 
 def test_default_list_uses_cursor_page_and_offset_path_is_removed() -> None:

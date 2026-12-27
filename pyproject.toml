@@ -1,20 +1,21 @@
 [project]
 name = "dms-core"
-version = "0.11.0"
+version = "0.12.0"
 description = "A Python package for DocMesh, a document management system."
 readme = "README.md"
-requires-python = ">=3.11"
+requires-python = ">=3.14"
 dependencies = [
     "aiosqlite>=0.22.1",
     "asyncpg>=0.31.0",
     "minio>=7.2.20",
     "psycopg[binary]>=3.3.4",
     "pydantic>=2.13.4",
-    "sqlalchemy>=2.0.51",
+    "sqlalchemy[asyncio]>=2.1.10",
 ]
 
 [dependency-groups]
 dev = [
+    "pytest>=9.1.0",
     "pytest-asyncio>=1.4.0",
     "ruff>=0.16.3",
 ]
@@ -30,3 +31,4 @@ python_files = ["test_*.py"]
 python_functions = ["test_*"]
 markers = ["integration: mark test as integration test (requires external services)"]
 asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"

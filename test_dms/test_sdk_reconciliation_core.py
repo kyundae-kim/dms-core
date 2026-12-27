@@ -85,6 +85,8 @@ def test_complete_deletion_requires_deleting_and_absent_object_then_soft_or_hard
         partition=DEFAULT_PARTITION,
     )
     assert dry.applied is False
+    assert dry.inspection.issue is RecoveryIssue.DELETION_INCOMPLETE
+    assert dry.inspection.object_exists is False
     assert (
         metadata.get_metadata("doc-1", partition=DEFAULT_PARTITION).status
         is DocumentStatus.DELETING
@@ -94,6 +96,10 @@ def test_complete_deletion_requires_deleting_and_absent_object_then_soft_or_hard
     )
     assert done.applied is True
     assert done.inspection.status is DocumentStatus.DELETED
+    with pytest.raises(ValidationError, match="outside deletion"):
+        sdk.reconcile_document(
+            "doc-1", RecoveryAction.MARK_FAILED, partition=DEFAULT_PARTITION
+        )
 
     uploaded2 = _upload(sdk, "doc-2")
     metadata.update_metadata(replace(uploaded2, status=DocumentStatus.DELETING))
@@ -130,6 +136,19 @@ def test_purge_orphan_requires_known_key_and_absent_metadata():
         sdk.reconcile_document(
             "doc-1", RecoveryAction.PURGE_ORPHAN_OBJECT, partition=DEFAULT_PARTITION
         )
+    preview = sdk.reconcile_document(
+        "doc-1",
+        RecoveryAction.PURGE_ORPHAN_OBJECT,
+        storage_key=uploaded.storage_key,
+        partition=DEFAULT_PARTITION,
+        dry_run=True,
+    )
+    assert preview.applied is False
+    assert preview.inspection.metadata_exists is False
+    assert preview.inspection.object_exists is True
+    assert preview.inspection.storage_key == uploaded.storage_key
+    assert objects.object_exists("doc-1", uploaded.storage_key) is True
+
     result = sdk.reconcile_document(
         "doc-1",
         RecoveryAction.PURGE_ORPHAN_OBJECT,
@@ -137,6 +156,8 @@ def test_purge_orphan_requires_known_key_and_absent_metadata():
         partition=DEFAULT_PARTITION,
     )
     assert result.applied is True
+    assert result.inspection.object_exists is False
+    assert result.inspection.consistent
     assert objects.object_exists("doc-1", uploaded.storage_key) is False
 
 

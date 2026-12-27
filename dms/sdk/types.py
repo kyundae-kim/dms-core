@@ -9,6 +9,8 @@ from datetime import UTC, datetime
 from enum import StrEnum
 from typing import Any, BinaryIO, Self
 
+from dms._async import complete_on_cancel
+from dms.domain.interfaces import AsyncBinaryReader
 from dms.domain.models import (
     DocumentMetadata,
     DocumentPartition,
@@ -33,6 +35,17 @@ class UploadDocumentRequest:
 @dataclass(slots=True, kw_only=True)
 class UploadDocumentStreamRequest:
     stream: BinaryIO
+    size: int
+    filename: str
+    content_type: str
+    document_id: str | None = None
+    metadata: dict[str, Any] | None = None
+    created_by: str | None = None
+
+
+@dataclass(slots=True, kw_only=True)
+class AsyncUploadDocumentStreamRequest:
+    stream: AsyncBinaryReader
     size: int
     filename: str
     content_type: str
@@ -136,6 +149,15 @@ def public_metadata(
     )
 
 
+@dataclass(frozen=True, slots=True, kw_only=True)
+class DocumentVersion:
+    number: int
+    metadata: PublicDocumentMetadata
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"number": self.number, "metadata": self.metadata.to_public_dict()}
+
+
 @dataclass(slots=True, kw_only=True)
 class UploadOperationResult:
     scope: str
@@ -154,6 +176,16 @@ class UploadOperationResult:
             "created_at": _serialize_datetime(self.created_at),
             "updated_at": _serialize_datetime(self.updated_at),
         }
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class UploadRecoveryResult:
+    operation: UploadOperationResult
+    target_state: UploadOperationState
+    metadata_exists: bool
+    object_exists: bool | None
+    applied: bool
+    requires_abandoned: bool
 
 
 @dataclass(slots=True, kw_only=True)
@@ -223,11 +255,10 @@ class DocumentContentStream:
 
 @dataclass(slots=True, kw_only=True)
 class AsyncDocumentContentStream:
-    """Async stream supporting both native async and compatibility sources."""
+    """An asynchronous body stream with idempotent resource cleanup."""
 
     document_id: str
-    _source: DocumentContentStream | None = None
-    _async_stream: Any = None
+    _async_stream: AsyncBinaryReader
     _content_type: str | None = None
     _filename: str | None = None
     _size: int | None = None
@@ -235,28 +266,23 @@ class AsyncDocumentContentStream:
     _async_close_callback: Callable[[], Awaitable[object] | object] | None = None
     chunk_size: int = 65536
     _closed: bool = False
+    _close_task: asyncio.Task[None] | None = field(default=None, init=False, repr=False)
 
     @property
     def content_type(self) -> str:
-        return (
-            self._source.content_type
-            if self._source is not None
-            else self._content_type or ""
-        )
+        return self._content_type or ""
 
     @property
     def filename(self) -> str:
-        return (
-            self._source.filename if self._source is not None else self._filename or ""
-        )
+        return self._filename or ""
 
     @property
     def size(self) -> int:
-        return self._source.size if self._source is not None else self._size or 0
+        return self._size or 0
 
     @property
     def checksum(self) -> str | None:
-        return self._source.checksum if self._source is not None else self._checksum
+        return self._checksum
 
     @property
     def closed(self) -> bool:
@@ -269,6 +295,9 @@ class AsyncDocumentContentStream:
         self, exc_type: object, exc_value: object, traceback: object
     ) -> None:
         await self.aclose()
+
+    def __aiter__(self) -> AsyncIterator[bytes]:
+        return self.iter_chunks()
 
     def iter_chunks(self, chunk_size: int | None = None) -> AsyncIterator[bytes]:
         return self.aiter_chunks_closing(chunk_size)
@@ -283,12 +312,7 @@ class AsyncDocumentContentStream:
             if size <= 0:
                 raise ValueError("chunk_size must be positive")
             while True:
-                if self._source is not None:
-                    chunk = await asyncio.to_thread(self._source.stream.read, size)
-                else:
-                    chunk = self._async_stream.read(size)
-                    if inspect.isawaitable(chunk):
-                        chunk = await chunk
+                chunk = await self._async_stream.read(size)
                 if not chunk:
                     break
                 yield chunk
@@ -303,40 +327,25 @@ class AsyncDocumentContentStream:
                     raise
 
     async def aclose(self) -> None:
+        async def close_source() -> None:
+            try:
+                close = (
+                    self._async_close_callback
+                    or getattr(self._async_stream, "aclose", None)
+                    or getattr(self._async_stream, "close", None)
+                )
+                if close is not None:
+                    result = close()
+                    if inspect.isawaitable(result):
+                        await result
+            finally:
+                self._closed = True
+
         if self._closed:
             return
-
-        async def close_source() -> None:
-            if self._source is not None:
-                await asyncio.to_thread(self._source.close)
-                return
-            if self._async_close_callback is not None:
-                result = self._async_close_callback()
-                if inspect.isawaitable(result):
-                    await result
-                return
-            close = getattr(self._async_stream, "close", None)
-            if close is not None:
-                result = close()
-                if inspect.isawaitable(result):
-                    await result
-
-        close_task = asyncio.create_task(close_source())
-        try:
-            await asyncio.shield(close_task)
-        except asyncio.CancelledError as cancellation:
-            try:
-                await close_task
-            except BaseException as cleanup_error:  # noqa: BLE001 - preserve cancellation
-                cancellation.add_note(
-                    "async document stream cleanup failed while cancellation "
-                    f"was pending: {cleanup_error!r}"
-                )
-            else:
-                self._closed = True
-            raise
-        else:
-            self._closed = True
+        if self._close_task is None:
+            self._close_task = asyncio.create_task(close_source())
+        await complete_on_cancel(self._close_task)
 
 
 @dataclass(slots=True, kw_only=True)
@@ -444,9 +453,10 @@ class DocumentInspection:
     consistent: bool
     issue: RecoveryIssue
     storage_key: str | None = None
+    missing_versions: tuple[int, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        result = {
             "document_id": self.document_id,
             "metadata_exists": self.metadata_exists,
             "object_exists": self.object_exists,
@@ -455,6 +465,9 @@ class DocumentInspection:
             "issue": self.issue.value,
             "storage_key": self.storage_key,
         }
+        if self.missing_versions:
+            result["missing_versions"] = list(self.missing_versions)
+        return result
 
 
 @dataclass(slots=True, kw_only=True)
@@ -524,8 +537,7 @@ class BatchReconciliationResult:
                     document_id=item.document_id,
                     action=item.action,
                     storage_key=item.inspection.storage_key
-                    if item.action is RecoveryAction.PURGE_ORPHAN_OBJECT
-                    and item.inspection is not None
+                    if item.inspection is not None
                     else None,
                 )
                 for item in self.items
