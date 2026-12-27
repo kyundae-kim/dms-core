@@ -4,7 +4,7 @@
 
 - `dms/sdk/`에는 DocMesh의 동기·비동기 SDK와 팩터리가 있습니다. 공개 API는 `from dms import ...`로 가져오세요.
 - `dms/domain/`은 문서 모델과 저장소 인터페이스를 정의합니다. `dms/infrastructure/`는 SQLite, PostgreSQL, MinIO 어댑터를 제공하며, 데이터베이스 엔진과 MinIO 클라이언트는 호스트 애플리케이션이 전달합니다.
-- `test_dms/`에는 테스트와 공용 테스트 대역이 있습니다. 사용 예시는 `README.md`, 개발 목표와 요구사항은 `harness/GOAL.md`를 참고하세요.
+- `test_dms/`에는 테스트와 공용 테스트 대역이 있습니다.
 
 ## 로컬 개발
 
